@@ -101,6 +101,11 @@ pub struct DecodeConfig {
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
     pub heartbeat_max_failures: u32,
+    /// How long every writer of a cancelled room must be both out of reach
+    /// and silent before its destination pages go back without their stop
+    /// acknowledgments. Zero never releases them without one, and loses a
+    /// room's pages whenever a Prefill rank dies holding them.
+    pub release_grace: Duration,
 }
 
 /// A Prefill rank a route reaches.
@@ -124,10 +129,28 @@ struct Landed {
 /// the room's Prefill DP group and the target ranks.
 type ConnectionKey = (String, u64, Vec<i64>);
 
-#[derive(Default)]
 struct Cancellation {
     acknowledged: BTreeSet<i64>,
     sent: Option<Instant>,
+    /// When this rank first asked the room's writers to stop.
+    since: Instant,
+    /// When a writer that has not acknowledged the stop last said anything
+    /// about the room: it is alive, so it may still be writing.
+    last_sign_of_life: Instant,
+    /// Whether releasing the pages without an acknowledgment was reported.
+    reported: bool,
+}
+
+impl Cancellation {
+    fn new(now: Instant) -> Self {
+        Self {
+            acknowledged: BTreeSet::new(),
+            sent: None,
+            since: now,
+            last_sign_of_life: now,
+            reported: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -189,7 +212,15 @@ impl State {
     /// Apply one Prefill rank's report.
     fn apply(&mut self, message: StatusMessage) {
         let room = message.room;
-        if !self.tracked.contains(&room) || self.cancellations.contains_key(&room) {
+        if !self.tracked.contains(&room) {
+            return;
+        }
+        if let Some(cancellation) = self.cancellations.get_mut(&room) {
+            // A report says nothing about the writes, but a writer that
+            // sends one is alive and may still be running them.
+            if !cancellation.acknowledged.contains(&message.prefill_rank) {
+                cancellation.last_sign_of_life = Instant::now();
+            }
             return;
         }
         match message.status {
@@ -308,6 +339,7 @@ impl State {
             return;
         }
         if let Some(cancellation) = self.cancellations.get_mut(&room) {
+            cancellation.last_sign_of_life = Instant::now();
             cancellation.acknowledged.insert(rank);
         }
     }
@@ -392,6 +424,7 @@ struct Shared {
     layout: Contract,
     tp_size: i64,
     tp_rank: i64,
+    release_grace: Duration,
     metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
 }
 
@@ -415,14 +448,18 @@ impl Shared {
         } else {
             state.rooms.update(room, TransferPoll::Failed);
         }
-        let cancellation = state.cancellations.entry(room).or_default();
+        let now = Instant::now();
+        let cancellation = state
+            .cancellations
+            .entry(room)
+            .or_insert_with(|| Cancellation::new(now));
         if cancellation
             .sent
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
             return;
         }
-        cancellation.sent = Some(Instant::now());
+        cancellation.sent = Some(now);
         if state.admissions.contains_key(&room) {
             if let Some(targets) = state.targets.get(&room) {
                 for target in targets.iter() {
@@ -567,6 +604,76 @@ impl Shared {
             tracing::debug!(room, "connected");
         }
         Ok(())
+    }
+
+    /// Whether `room`'s destination pages may go back.
+    ///
+    /// Normally only its writers' stop acknowledgments release them. A
+    /// writer that is gone never acknowledges, so the pages would stay
+    /// pinned for the process's lifetime. They also go back once, for the
+    /// whole `release_grace`, every writer that has not acknowledged the
+    /// stop refused this rank's messages and none of them said anything
+    /// about the room: a writer whose process is gone refuses them, and
+    /// one that came back on a fresh port refuses them at the old one. A
+    /// writer that still takes them is alive and may still be writing,
+    /// however long retiring its writes takes.
+    ///
+    /// This is a risk policy, not a fence: a write the peer never retired
+    /// can still land in pages a later request has taken. Mooncake offers
+    /// no way to prove a failed batch stopped, so the alternative is a
+    /// cache that loses a room's pages whenever a Prefill rank dies.
+    fn retired(&self, room: u64, now: Instant) -> bool {
+        let mut state = self.state();
+        if state.cancellation_retired(room) {
+            return true;
+        }
+        if self.release_grace.is_zero() {
+            return false;
+        }
+        let Some(cancellation) = state.cancellations.get(&room) else {
+            return false;
+        };
+        let since = cancellation.since;
+        let last_sign_of_life = cancellation.last_sign_of_life;
+        let reported = cancellation.reported;
+        let acknowledged = cancellation.acknowledged.clone();
+        if now < since + self.release_grace || now < last_sign_of_life + self.release_grace {
+            return false;
+        }
+        let Some(targets) = state.targets.get(&room).cloned() else {
+            return false;
+        };
+        let mut silent = Vec::new();
+        for target in targets.iter() {
+            if acknowledged.contains(&target.rank) {
+                continue;
+            }
+            let out_of_reach = self
+                .transport
+                .sockets
+                .failing_since(&target.host, target.port)
+                .is_some_and(|failing| now >= failing + self.release_grace);
+            if !out_of_reach {
+                return false;
+            }
+            silent.push(join_host_port(&target.host, target.port));
+        }
+        if !reported {
+            if let Some(cancellation) = state.cancellations.get_mut(&room) {
+                cancellation.reported = true;
+            }
+            tracing::error!(
+                room,
+                ?silent,
+                grace = ?self.release_grace,
+                "releasing destination pages without their writers' stop acknowledgments: \
+                 the writers have been out of reach and silent for the whole grace"
+            );
+            if let Some(metrics) = &self.metrics {
+                metrics.record_forced_release();
+            }
+        }
+        true
     }
 
     /// A room whose registration or manifest never reached a Prefill rank:
@@ -836,6 +943,7 @@ impl DecodePeer {
             layout,
             tp_size: config.tp_size,
             tp_rank: config.tp_rank,
+            release_grace: config.release_grace,
             metrics: config.peer.metrics.clone(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -1070,7 +1178,7 @@ impl TransferPeer for DecodePeer {
                 self.shared.cancel(receiver.room);
             }
             retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
+                !failed || self.shared.retired(receiver.room, now),
             ));
         }
         let retired = if replica.size() > 1 && has_failure {
@@ -1262,7 +1370,9 @@ mod tests {
         );
         state.admissions.insert(1, 3);
         state.apply(StatusMessage::bare(1, TransferPoll::Failed, 0));
-        state.cancellations.insert(1, Cancellation::default());
+        state
+            .cancellations
+            .insert(1, Cancellation::new(Instant::now()));
         assert!(!state.cancellation_retired(1));
         state.acknowledge_cancellation(1, "cache", 0);
         assert!(!state.cancellation_retired(1));
@@ -1300,7 +1410,9 @@ mod tests {
             ]),
         );
         state.admissions.insert(1, 7);
-        state.cancellations.insert(1, Cancellation::default());
+        state
+            .cancellations
+            .insert(1, Cancellation::new(Instant::now()));
         state.acknowledge_cancellation(1, "old", 0);
         state.acknowledge_cancellation(1, "current", 9);
         assert!(!state.cancellation_retired(1));
@@ -1320,7 +1432,9 @@ mod tests {
     fn cancelling_before_admission_blocks_a_late_connection_without_waiting_for_ack() {
         let mut state = State::default();
         state.tracked.insert(1);
-        state.cancellations.insert(1, Cancellation::default());
+        state
+            .cancellations
+            .insert(1, Cancellation::new(Instant::now()));
         assert!(state.cancellation_retired(1));
         assert!(!state.attach(1, "prefill:80", &route(), Arc::new(Vec::new())));
         assert!(state.targets.is_empty());

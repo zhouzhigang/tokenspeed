@@ -124,6 +124,7 @@ fn replacing_a_cache_retires_queued_layerwise_reads_before_releasing_the_room() 
         &destination,
         Duration::from_secs(60),
         Some(steps.as_ptr() as usize),
+        NO_FORCED_RELEASE,
     );
     let (mut mesh, group) = single_rank();
     let rid = "retired-queued";

@@ -128,6 +128,7 @@ fn cancellation_retires_queued_layerwise_work_before_releasing_the_room() {
         &destination,
         Duration::from_secs(120),
         Some(steps.as_ptr() as usize),
+        NO_FORCED_RELEASE,
     );
     let (mut mesh, group) = single_rank();
     let rid = "queued";

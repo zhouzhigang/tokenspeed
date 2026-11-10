@@ -90,19 +90,30 @@ struct Message {
     room: Option<u64>,
 }
 
-/// A peer's queue: the task that owns its PUSH socket, and until when the
-/// endpoint is left alone after failing to take a message.
+/// How an endpoint has been answering.
+#[derive(Default)]
+struct Health {
+    /// When it first failed to take a message after its last success;
+    /// `None` once it takes one again.
+    failing_since: Option<Instant>,
+    /// Until when it is skipped after its most recent failure.
+    blocked_until: Option<Instant>,
+}
+
+/// A peer's queue: the task that owns its PUSH socket, and how the peer has
+/// been answering.
 struct Endpoint {
     queue: tokio::sync::mpsc::Sender<Message>,
-    blocked_until: Arc<Mutex<Option<Instant>>>,
+    health: Arc<Mutex<Health>>,
 }
 
 impl Endpoint {
     /// Whether the endpoint is still within its quarantine.
     fn blocked(&self, now: Instant) -> bool {
-        self.blocked_until
+        self.health
             .lock()
             .expect("the PD endpoint lock is poisoned")
+            .blocked_until
             .is_some_and(|until| now < until)
     }
 }
@@ -200,6 +211,23 @@ impl Sockets {
         )
     }
 
+    /// Since when the peer has taken nothing; `None` if it took this
+    /// rank's last message, or if nothing has been sent to it yet.
+    ///
+    /// A peer whose process is gone refuses every message, and one that
+    /// moved to a fresh port refuses them at the old one, so this is how
+    /// long a peer has been provably out of reach of this rank.
+    pub fn failing_since(&self, host: &str, port: u16) -> Option<Instant> {
+        self.endpoints
+            .lock()
+            .expect("the PD endpoint lock is poisoned")
+            .get(&address(host, port))?
+            .health
+            .lock()
+            .expect("the PD endpoint lock is poisoned")
+            .failing_since
+    }
+
     /// Forget a peer: its queue closes, its task ends and its socket
     /// closes with it. A rank that comes back binds a new port, so its old
     /// endpoint would otherwise keep a task and a quarantine forever.
@@ -247,8 +275,8 @@ impl Sockets {
     /// Start the task that owns one endpoint's PUSH socket.
     fn spawn(&self, endpoint: String) -> Endpoint {
         let (queue, mut messages) = tokio::sync::mpsc::channel::<Message>(QUEUE_DEPTH);
-        let blocked_until = Arc::new(Mutex::new(None));
-        let blocked = blocked_until.clone();
+        let health = Arc::new(Mutex::new(Health::default()));
+        let reported = health.clone();
         let undeliverable = self.undeliverable.clone();
         self.runtime.spawn(async move {
             let mut socket = None;
@@ -261,7 +289,8 @@ impl Sockets {
                 .await
                 {
                     Ok(Ok(())) => {
-                        *blocked.lock().expect("the PD endpoint lock is poisoned") = None;
+                        *reported.lock().expect("the PD endpoint lock is poisoned") =
+                            Health::default();
                         continue;
                     }
                     Ok(Err(error)) => error,
@@ -271,8 +300,11 @@ impl Sockets {
                 // next message from a fresh one.
                 socket = None;
                 dropped += 1;
-                *blocked.lock().expect("the PD endpoint lock is poisoned") =
-                    Some(Instant::now() + QUARANTINE);
+                let now = Instant::now();
+                let mut health = reported.lock().expect("the PD endpoint lock is poisoned");
+                health.failing_since.get_or_insert(now);
+                health.blocked_until = Some(now + QUARANTINE);
+                drop(health);
                 if let Some(room) = message.room {
                     undeliverable
                         .lock()
@@ -288,10 +320,7 @@ impl Sockets {
                 );
             }
         });
-        Endpoint {
-            queue,
-            blocked_until,
-        }
+        Endpoint { queue, health }
     }
 
     /// Record that a room's message never left this rank.
@@ -403,6 +432,7 @@ mod tests {
         ));
         let frames = received.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(frames, [Bytes::from_static(b"7"), Bytes::from_static(b"x")]);
+        assert_eq!(sender.failing_since("127.0.0.1", receiver.port()), None);
     }
 
     /// The regression this module exists for: a peer that is gone must not
@@ -452,6 +482,9 @@ mod tests {
             reported = sender.take_undeliverable();
         }
         assert_eq!(reported, [7]);
+        // The peer is provably out of reach, which is what lets a room's
+        // pages go back without its stop acknowledgment.
+        assert!(sender.failing_since("127.0.0.1", dead).is_some());
         // Quarantined: the next room is refused here instead of waiting for
         // another connection attempt to be given up on.
         assert!(!sender.send_for_room("127.0.0.1", dead, 8, vec![ascii(8)]));

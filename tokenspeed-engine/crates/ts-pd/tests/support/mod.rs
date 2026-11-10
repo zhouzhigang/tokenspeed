@@ -178,13 +178,19 @@ pub(crate) fn peer_config(library: PathBuf, region: &[u8]) -> PeerConfig {
     }
 }
 
+/// Long enough that no fixture reaches it: a test that wants a forced
+/// release passes its own.
+pub(crate) const NO_FORCED_RELEASE: Duration = Duration::from_secs(300);
+
 pub(crate) struct Pair {
     pub(crate) prefill: PrefillPeer,
     pub(crate) prefill_outbox: ts_pd::PrefillOutbox,
     pub(crate) decode: DecodePeer,
     pub(crate) decode_outbox: ts_pd::DecodeOutbox,
     pub(crate) bootstrap: BootstrapInfo,
-    _server: BootstrapServer,
+    /// Kept alive for the peers; a test that takes the pair apart must
+    /// keep it alive itself.
+    pub(crate) _server: BootstrapServer,
 }
 
 pub(crate) fn pair(
@@ -193,7 +199,14 @@ pub(crate) fn pair(
     destination: &[u8],
     bootstrap_timeout: Duration,
 ) -> Pair {
-    pair_with(library, source, destination, bootstrap_timeout, None)
+    pair_with(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        None,
+        NO_FORCED_RELEASE,
+    )
 }
 
 pub(crate) fn pair_with(
@@ -202,6 +215,7 @@ pub(crate) fn pair_with(
     destination: &[u8],
     bootstrap_timeout: Duration,
     step_address: Option<usize>,
+    release_grace: Duration,
 ) -> Pair {
     let server = BootstrapServer::start(0, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -250,6 +264,7 @@ pub(crate) fn pair_with(
         waiting_timeout: Duration::from_secs(60),
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
+        release_grace,
     })
     .unwrap();
     Pair {
@@ -264,6 +279,75 @@ pub(crate) fn pair_with(
         },
         _server: server,
     }
+}
+
+/// A Decode rank alone, with a bootstrap server no Prefill peer backs:
+/// `register_absent_prefill` fills in a rank whose control port is closed,
+/// which is what a writer whose process is gone looks like from here.
+pub(crate) fn decode_only(
+    library: PathBuf,
+    destination: &[u8],
+    release_grace: Duration,
+) -> (
+    DecodePeer,
+    ts_pd::DecodeOutbox,
+    BootstrapServer,
+    BootstrapInfo,
+) {
+    let server = BootstrapServer::start(0, Registry::CacheLayouts).unwrap();
+    let port = server.port();
+    let destination_base = destination.as_ptr() as u64;
+    let (decode, outbox) = DecodePeer::start(DecodeConfig {
+        peer: peer_config(library, destination),
+        arena_base: destination_base,
+        layout: layout(Some(destination_base)).into_bytes(),
+        tp_size: 1,
+        tp_rank: 0,
+        waiting_timeout: Duration::from_secs(60),
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_max_failures: 2,
+        release_grace,
+    })
+    .unwrap();
+    (
+        decode,
+        outbox,
+        server,
+        BootstrapInfo {
+            host: "127.0.0.1".to_owned(),
+            port,
+            room: 4242,
+        },
+    )
+}
+
+/// Register a Prefill rank whose control port nothing listens on, so every
+/// message this rank sends it is refused.
+pub(crate) fn register_absent_prefill(server: &BootstrapServer) {
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    let body = json!({
+        "role": "Prefill",
+        "world_size": 1,
+        "dp_size": 1,
+        "pp_size": 1,
+        "rank_ip": "127.0.0.1",
+        "rank_port": closed,
+        "engine_rank": 0,
+        "cache_layout": layout(None),
+        "cache_fields_by_stage": [FIELDS],
+    });
+    let response = ureq::put(&format!("http://127.0.0.1:{}/route", server.port()))
+        .timeout(Duration::from_secs(5))
+        .send_json(body);
+    assert!(
+        response.is_ok(),
+        "registering an absent prefill rank failed"
+    );
 }
 
 impl Pair {

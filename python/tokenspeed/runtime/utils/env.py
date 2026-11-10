@@ -345,6 +345,11 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(-1)
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # How long every writer of a cancelled decode request must be both out
+    # of reach and silent before its destination pages go back without
+    # their stop acknowledgments. 0 waits for an acknowledgment forever,
+    # which loses a room's pages whenever a prefill rank dies holding them.
+    TOKENSPEED_DISAGGREGATION_DEAD_PREFILL_RELEASE_GRACE = EnvInt(300)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB = EnvInt(4096)

@@ -366,6 +366,7 @@ pub fn start(
                 heartbeat_max_failures: role_settings
                     .getattr("heartbeat_max_failures")?
                     .extract()?,
+                release_grace: seconds(role_settings.getattr("release_grace_s")?.extract()?),
             };
             if !epd.is_none() {
                 return Err(refuse_epd());

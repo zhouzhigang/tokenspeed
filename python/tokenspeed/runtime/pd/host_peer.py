@@ -138,6 +138,10 @@ class DecodeSettings:
         waiting_timeout_s: How long an admitted request may wait for its KV.
         heartbeat_interval_s: How often the Prefill nodes' health is checked.
         heartbeat_max_failures: Failed checks after which a node is lost.
+        release_grace_s: How long every writer of a cancelled request must
+            be both out of reach and silent before its pages go back
+            without their stop acknowledgments; 0 never releases them
+            without one.
     """
 
     arena_base: int
@@ -147,6 +151,7 @@ class DecodeSettings:
     waiting_timeout_s: float
     heartbeat_interval_s: float
     heartbeat_max_failures: int
+    release_grace_s: float
 
 
 def enable_mooncake_ipv6_for_host(hostname: str) -> None:
@@ -336,6 +341,12 @@ def build_host_peer(
                 ),
                 heartbeat_max_failures=max(
                     envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE.get(), 1
+                ),
+                release_grace_s=max(
+                    float(
+                        envs.TOKENSPEED_DISAGGREGATION_DEAD_PREFILL_RELEASE_GRACE.get()
+                    ),
+                    0.0,
                 ),
             ),
         )

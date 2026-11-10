@@ -1119,6 +1119,7 @@ carry the `model_name` and `app_key` labels:
 | `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer, recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
 | `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`) or `waiting_for_input` (decode never received the transfer-done signal; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). |
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
+| `tokenspeed:kv_transfer_forced_releases_total` | Counter | Rooms whose destination pages the decode node released without their writers' stop acknowledgments, every writer having been out of reach and silent for `TOKENSPEED_DISAGGREGATION_DEAD_PREFILL_RELEASE_GRACE` (300 s; `0` waits for an acknowledgment forever, which loses a room's pages whenever a prefill rank dies holding them). A write the peer never retired can still land in released pages, so a rising count alongside corrupted output points here. |
 
 ## TokenSpeed-specific runtime knobs
 

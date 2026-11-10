@@ -930,6 +930,7 @@ pub struct KvTransferMetrics {
     size_bytes: Metric,
     timeouts: Metric,
     failures: Metric,
+    forced_releases: Metric,
 }
 
 impl KvTransferMetrics {
@@ -967,6 +968,14 @@ impl KvTransferMetrics {
                  failed on prefill-node loss on the decode node. Timeouts are counted separately.",
                 &names,
             ),
+            forced_releases: Metric::counter(
+                exporter,
+                "tokenspeed:kv_transfer_forced_releases",
+                "Rooms whose destination pages the decode node released without their writers' \
+                 stop acknowledgments, every writer having been out of reach and silent for the \
+                 whole release grace. A write the peer never retired can still land in them.",
+                &names,
+            ),
         }
     }
 
@@ -986,6 +995,12 @@ impl KvTransferMetrics {
     /// A transfer aborted on failure.
     pub fn record_failure(&self) {
         self.failures.inc(&[&self.labels[0], &self.labels[1]], 1.0);
+    }
+
+    /// A room's destination pages released without a stop acknowledgment.
+    pub fn record_forced_release(&self) {
+        self.forced_releases
+            .inc(&[&self.labels[0], &self.labels[1]], 1.0);
     }
 
     /// Bytes one send moved.
