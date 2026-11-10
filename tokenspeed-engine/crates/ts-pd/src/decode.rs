@@ -54,6 +54,7 @@ use crate::{
         manifest::{build_manifest, validate_manifest},
         registration::{plan_route, PrefillRoute},
     },
+    net::Undelivered,
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
     wire::{self, StatusMessage},
@@ -71,6 +72,11 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// of a healthy node wait out a lost node's timeouts, once per room and
 /// once per rank of it.
 const LOOKUP_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Why a room failed without its node being asked anything.
+fn unanswered(addr: &str) -> String {
+    format!("Prefill instance at bootstrap_addr {addr} is not answering lookups")
+}
 
 /// A fresh cache must never inherit the identity of a reused transport address.
 fn new_cache_id() -> std::io::Result<String> {
@@ -137,7 +143,9 @@ struct Cancellation {
     /// When a writer that has not acknowledged the stop last said anything
     /// about the room: it is alive, so it may still be writing.
     last_sign_of_life: Instant,
-    /// Whether releasing the pages without an acknowledgment was reported.
+    /// The writers this rank gave up on, once it has: their endpoints.
+    forced: Option<Vec<String>>,
+    /// Whether the replica-agreed release was reported.
     reported: bool,
 }
 
@@ -148,6 +156,7 @@ impl Cancellation {
             sent: None,
             since: now,
             last_sign_of_life: now,
+            forced: None,
             reported: false,
         }
     }
@@ -198,6 +207,13 @@ impl State {
     /// `addr` answered: let its rooms look up again at once.
     fn lookups_answered(&mut self, addr: &str) {
         self.unanswered.remove(addr);
+    }
+
+    /// Forget the addresses whose backoff has run out. A node that never
+    /// got as far as a route is never health-checked, so nothing else
+    /// would ever take its entry out again.
+    fn retire_lookup_backoffs(&mut self, now: Instant) {
+        self.unanswered.retain(|_, until| now < *until);
     }
 
     /// Fail a tracked room; an untracked one has nothing to fail.
@@ -339,7 +355,9 @@ impl State {
             return;
         }
         if let Some(cancellation) = self.cancellations.get_mut(&room) {
-            cancellation.last_sign_of_life = Instant::now();
+            // Not a sign of life: an acknowledgment says this writer
+            // stopped, and it is never asked again, so a healthy writer
+            // cannot keep a dead one's room from reaching its grace.
             cancellation.acknowledged.insert(rank);
         }
     }
@@ -361,20 +379,10 @@ impl State {
     /// The Prefill node at bootstrap address `addr` is lost: forget its
     /// route and its connections, and fail its unfinished rooms. Returns how
     /// many failed.
-    fn lose_node(&mut self, addr: &str) -> (usize, Vec<(String, u16)>) {
+    fn lose_node(&mut self, addr: &str) -> usize {
         self.lookups_failed(addr, Instant::now());
-        let mut endpoints = Vec::new();
-        self.connections.retain(|(connected, _, _), targets| {
-            if connected == addr {
-                endpoints.extend(
-                    targets
-                        .iter()
-                        .map(|target| (target.host.clone(), target.port)),
-                );
-                return false;
-            }
-            true
-        });
+        self.connections
+            .retain(|(connected, _, _), _| connected != addr);
         self.routes.remove(addr);
         let rooms = self.addr_rooms.remove(addr).unwrap_or_default();
         let mut affected = 0;
@@ -392,7 +400,18 @@ impl State {
             );
             affected += 1;
         }
-        (affected, endpoints)
+        affected
+    }
+
+    /// Every Prefill endpoint a tracked request or a recorded route still
+    /// points at.
+    fn endpoints_in_use(&self) -> Vec<(String, u16)> {
+        self.targets
+            .values()
+            .chain(self.connections.values())
+            .flat_map(|targets| targets.iter())
+            .map(|target| (target.host.clone(), target.port))
+            .collect()
     }
 
     fn clear(&mut self, room: u64, addr: &str) {
@@ -461,12 +480,39 @@ impl Shared {
         }
         cancellation.sent = Some(now);
         if state.admissions.contains_key(&room) {
-            if let Some(targets) = state.targets.get(&room) {
+            let acknowledged = state
+                .cancellations
+                .get(&room)
+                .map(|cancellation| cancellation.acknowledged.clone())
+                .unwrap_or_default();
+            if let Some(targets) = state.targets.get(&room).cloned() {
                 for target in targets.iter() {
+                    if acknowledged.contains(&target.rank) {
+                        continue;
+                    }
+                    // The plain form first, which every Prefill build
+                    // answers for a cache it knows, then the one carrying
+                    // this rank's address, which only a build that
+                    // understands it needs. A rank that predates the
+                    // second cannot answer for a cache it never
+                    // registered at all, and while it stays reachable
+                    // nothing here can release the room either; that room
+                    // shows up in the drain warning until both sides are
+                    // upgraded.
                     self.transport.sockets.send(
                         &target.host,
                         target.port,
                         wire::cancellation_frames(room, &state.cache_id),
+                    );
+                    self.transport.sockets.send(
+                        &target.host,
+                        target.port,
+                        wire::cancellation_frames_with_reply(
+                            room,
+                            &state.cache_id,
+                            &self.local_ip,
+                            self.transport.sockets.port(),
+                        ),
                     );
                 }
             }
@@ -475,16 +521,28 @@ impl Shared {
 
     /// The route for `addr`, fetched and planned once.
     fn route(&self, addr: &str) -> Result<Arc<PrefillRoute>, String> {
-        if let Some(route) = self.state().routes.get(addr).cloned() {
-            return Ok(route);
+        {
+            let state = self.state();
+            if let Some(route) = state.routes.get(addr).cloned() {
+                return Ok(route);
+            }
+            // Only a lookup that would reach the network is skipped: a
+            // route already planned needs none, whatever the node is doing.
+            if state.lookups_failing(addr, Instant::now()) {
+                return Err(unanswered(addr));
+            }
         }
         let info = http::get_text(
             &format!("http://{addr}/route?engine_rank=-1&target_dp_group=-1"),
             LOOKUP_TIMEOUT,
         )
         .map_err(|error| {
-            tracing::error!(addr, error, "cannot fetch the prefill parallel info");
-            self.state().lookups_failed(addr, Instant::now());
+            tracing::error!(addr, %error, "cannot fetch the prefill parallel info");
+            // A server that answered is reachable, whatever it answered:
+            // only its silence makes the next room's lookup pointless.
+            if error.unreachable() {
+                self.state().lookups_failed(addr, Instant::now());
+            }
             format!("Could not fetch prefill parallel info from bootstrap_addr: {addr}")
         })?;
         let route = Arc::new(
@@ -506,11 +564,6 @@ impl Shared {
             if !state.tracked.contains(&room) || state.cancellations.contains_key(&room) {
                 return Ok(());
             }
-            if state.lookups_failing(addr, Instant::now()) {
-                return Err(format!(
-                    "Prefill instance at bootstrap_addr {addr} is not answering lookups"
-                ));
-            }
             state.cache_id.clone()
         };
         let route = self.route(addr)?;
@@ -522,6 +575,9 @@ impl Shared {
             None => {
                 let mut targets = Vec::with_capacity(route.target_tp_ranks.len());
                 for &rank in &route.target_tp_ranks {
+                    if self.state().lookups_failing(addr, Instant::now()) {
+                        return Err(unanswered(addr));
+                    }
                     let lookup_failed = || {
                         format!(
                             "Could not fetch bootstrap info for engine rank: {} and \
@@ -536,8 +592,13 @@ impl Shared {
                         LOOKUP_TIMEOUT,
                     )
                     .map_err(|error| {
-                        tracing::error!(addr, rank, error, "cannot fetch a prefill rank");
-                        self.state().lookups_failed(addr, Instant::now());
+                        tracing::error!(addr, rank, %error, "cannot fetch a prefill rank");
+                        // A rank that has not registered is answered with
+                        // an error; that says nothing about the ranks of
+                        // the other DP groups.
+                        if error.unreachable() {
+                            self.state().lookups_failed(addr, Instant::now());
+                        }
                         lookup_failed()
                     })?;
                     let info: serde_json::Value =
@@ -618,6 +679,9 @@ impl Shared {
     /// writer that still takes them is alive and may still be writing,
     /// however long retiring its writes takes.
     ///
+    /// A writer that takes a message now and then never reaches the
+    /// grace, which is the intent: it is running, so it may be writing.
+    ///
     /// This is a risk policy, not a fence: a write the peer never retired
     /// can still land in pages a later request has taken. Mooncake offers
     /// no way to prove a failed batch stopped, so the alternative is a
@@ -625,6 +689,11 @@ impl Shared {
     fn retired(&self, room: u64, now: Instant) -> bool {
         let mut state = self.state();
         if state.cancellation_retired(room) {
+            // Every writer acknowledged after all: an earlier round that
+            // would have given up on one must not be reported.
+            if let Some(cancellation) = state.cancellations.get_mut(&room) {
+                cancellation.forced = None;
+            }
             return true;
         }
         if self.release_grace.is_zero() {
@@ -635,7 +704,6 @@ impl Shared {
         };
         let since = cancellation.since;
         let last_sign_of_life = cancellation.last_sign_of_life;
-        let reported = cancellation.reported;
         let acknowledged = cancellation.acknowledged.clone();
         if now < since + self.release_grace || now < last_sign_of_life + self.release_grace {
             return false;
@@ -658,56 +726,69 @@ impl Shared {
             }
             silent.push(join_host_port(&target.host, target.port));
         }
-        if !reported {
-            if let Some(cancellation) = state.cancellations.get_mut(&room) {
-                cancellation.reported = true;
-            }
-            tracing::error!(
-                room,
-                ?silent,
-                grace = ?self.release_grace,
-                "releasing destination pages without their writers' stop acknowledgments: \
-                 the writers have been out of reach and silent for the whole grace"
-            );
-            if let Some(metrics) = &self.metrics {
-                metrics.record_forced_release();
-            }
+        if let Some(cancellation) = state.cancellations.get_mut(&room) {
+            cancellation.forced = Some(silent);
         }
         true
+    }
+
+    /// Report a forced release the whole replica agreed to, once.
+    fn report_forced_release(&self, room: u64) {
+        let mut state = self.state();
+        let Some(cancellation) = state.cancellations.get_mut(&room) else {
+            return;
+        };
+        if cancellation.reported {
+            return;
+        }
+        let Some(silent) = cancellation.forced.clone() else {
+            return;
+        };
+        cancellation.reported = true;
+        drop(state);
+        tracing::error!(
+            room,
+            ?silent,
+            grace = ?self.release_grace,
+            "releasing destination pages without their writers' stop acknowledgments: \
+             the writers have been out of reach and silent for the whole grace"
+        );
+        if let Some(metrics) = &self.metrics {
+            metrics.record_forced_release();
+        }
     }
 
     /// A room whose registration or manifest never reached a Prefill rank:
     /// fail it, and make the next room register again, since a rank may
     /// have missed the registration that named this cache.
-    fn undeliverable(&self, room: u64) {
+    fn undeliverable(&self, lost: &Undelivered) {
         let mut state = self.state();
-        if !state.tracked.contains(&room) || state.rooms.get(room) == Some(TransferPoll::Success) {
+        // Whatever the room's fate, the rank may never have learned where
+        // this cache is, so no later room may send it a manifest on the
+        // strength of a registration it did not take. Only the routes that
+        // rank belongs to: the node's other DP groups are not implicated.
+        state.connections.retain(|_, registered| {
+            !registered
+                .iter()
+                .any(|target| target.host == lost.host && target.port == lost.port)
+        });
+        if !state.tracked.contains(&lost.room)
+            || state.rooms.get(lost.room) == Some(TransferPoll::Success)
+        {
             return;
         }
-        let addr = state
-            .addr_rooms
-            .iter()
-            .find(|(_, rooms)| rooms.contains(&room))
-            .map(|(addr, _)| addr.clone());
-        if let Some(addr) = addr {
-            state
-                .connections
-                .retain(|(connected, _, _), _| *connected != addr);
-        }
         state.fail(
-            room,
+            lost.room,
             "A PD control message for this request did not reach its prefill rank",
         );
     }
 
     /// Fail every unfinished room reading from a lost Prefill node.
     fn lose_node(&self, addr: &str) {
-        let (affected, endpoints) = self.state().lose_node(addr);
-        // A rank that comes back binds a fresh port, so nothing will ever
-        // drain these queues again.
-        for (host, port) in endpoints {
-            self.transport.sockets.drop_endpoint(&host, port);
-        }
+        // Its ranks' queues are left alone: a room still draining needs
+        // their out-of-reach time as evidence, and the heartbeat's prune
+        // forgets them once nothing points at them.
+        let affected = self.state().lose_node(addr);
         if let Some(metrics) = &self.metrics {
             for _ in 0..affected {
                 metrics.record_failure();
@@ -732,9 +813,12 @@ impl Shared {
                     Duration::from_secs(3),
                 ) {
                     *count = 0;
-                    // Drop the rooms that ended.
+                    // The backoff is not cleared here: this proves
+                    // /health answers, and a server whose /route stalls
+                    // while /health is fine would have every room pay
+                    // that timeout again. A lookup that answers clears
+                    // it, and otherwise it runs out on its own.
                     let mut state = self.state();
-                    state.lookups_answered(&addr);
                     let State {
                         rooms, addr_rooms, ..
                     } = &mut *state;
@@ -749,6 +833,14 @@ impl Shared {
                     self.lose_node(&addr);
                 }
             }
+            // A lost rank is asked to stop until its room's pages go back,
+            // which recreates its queue; once nothing points at it, the
+            // queue and its task are no longer needed. The state stays
+            // locked across the prune, so no room can attach to a peer
+            // after it was found unreferenced.
+            let mut state = self.state();
+            state.retire_lookup_backoffs(Instant::now());
+            self.transport.sockets.prune(state.endpoints_in_use());
         }
     }
 }
@@ -1095,8 +1187,8 @@ impl TransferPeer for DecodePeer {
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
         // A control message that never left this rank is not a failure any
         // peer will report, so fail the rooms that were waiting on one.
-        for room in self.shared.transport.sockets.take_undeliverable() {
-            self.shared.undeliverable(room);
+        for lost in self.shared.transport.sockets.take_undeliverable() {
+            self.shared.undeliverable(&lost);
         }
         if self.order.is_empty() {
             return Ok(Vec::new());
@@ -1213,6 +1305,7 @@ impl TransferPeer for DecodePeer {
                     events.push(PdEvent::Failed(rid.clone()));
                 }
                 if retired != 0 {
+                    self.shared.report_forced_release(receiver.room);
                     events.push(PdEvent::Stopped(rid.clone()));
                     ended.push(rid.clone());
                 }
@@ -1441,6 +1534,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_backoff_is_forgotten_once_it_runs_out() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.lookups_failed("gone:80", now);
+        assert!(state.lookups_failing("gone:80", now));
+        // A node that never got as far as a route is never health-checked,
+        // so nothing else would take its entry out again.
+        state.retire_lookup_backoffs(now);
+        assert_eq!(state.unanswered.len(), 1);
+        state.retire_lookup_backoffs(now + LOOKUP_BACKOFF);
+        assert!(state.unanswered.is_empty());
+        assert!(!state.lookups_failing("gone:80", now));
+    }
+
+    #[test]
     fn losing_a_node_keeps_another_whose_address_extends_its_own() {
         let mut state = State::default();
         for (room, addr) in [(1, "host:80"), (2, "host:8000")] {
@@ -1449,9 +1557,7 @@ mod tests {
                 .connections
                 .insert((addr.to_owned(), 0, vec![0, 1]), Arc::new(Vec::new()));
         }
-        let (affected, endpoints) = state.lose_node("host:80");
-        assert_eq!(affected, 1);
-        assert!(endpoints.is_empty(), "the fixture registers no targets");
+        assert_eq!(state.lose_node("host:80"), 1);
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
         assert_eq!(state.rooms.get(2), Some(TransferPoll::Bootstrapped));
         let kept: Vec<&str> = state

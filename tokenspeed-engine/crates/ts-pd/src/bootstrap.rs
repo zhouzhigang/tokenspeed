@@ -528,9 +528,12 @@ mod tests {
             &url(&server, "/route?engine_rank=1&target_dp_group=0"),
             TIMEOUT,
         );
-        assert!(missing.unwrap_err().starts_with("500"));
+        let missing = missing.unwrap_err();
+        assert!(missing.message().starts_with("500"));
+        // An answer, however unhelpful, is not a silent server.
+        assert!(!missing.unreachable());
         let incomplete = http::get_text(&url(&server, "/route?engine_rank=1"), TIMEOUT);
-        assert!(incomplete.unwrap_err().starts_with("400"));
+        assert!(incomplete.unwrap_err().message().starts_with("400"));
         server.close();
         assert!(!http::healthy(&url(&server, "/health"), TIMEOUT, TIMEOUT));
     }

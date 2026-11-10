@@ -32,12 +32,47 @@ fn agent(connect: Duration, read: Duration) -> ureq::Agent {
         .build()
 }
 
-fn describe(error: ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(code, response) => {
-            format!("{code}, {}", response.into_string().unwrap_or_default())
+/// Why a call did not answer with a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The server could not be reached at all.
+    Unreachable(String),
+    /// It answered, but not with what was asked for: this says nothing
+    /// about the server's health, only about this one question.
+    Answered(String),
+}
+
+impl Failure {
+    /// What to tell the caller.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unreachable(message) | Self::Answered(message) => message,
         }
-        ureq::Error::Transport(transport) => transport.to_string(),
+    }
+
+    /// Whether the server itself could not be reached.
+    pub fn unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+fn describe(error: ureq::Error) -> Failure {
+    match error {
+        ureq::Error::Status(code, response) => match response.into_string() {
+            Ok(body) => Failure::Answered(format!("{code}, {body}")),
+            // The status arrived but its body stalled or broke. Reading
+            // one costs the whole read timeout, so for a lookup this is
+            // the same as silence: asking again only makes the next room
+            // wait it out too.
+            Err(error) => Failure::Unreachable(format!("{code}, {error}")),
+        },
+        ureq::Error::Transport(transport) => Failure::Unreachable(transport.to_string()),
     }
 }
 
@@ -47,17 +82,20 @@ pub fn put_json(url: &str, body: &serde_json::Value, timeout: Duration) -> Resul
         .put(url)
         .send_json(body)
         .map(|_| ())
-        .map_err(describe)
+        .map_err(|error| describe(error).message().to_owned())
 }
 
 /// `GET url`'s body.
-pub fn get_text(url: &str, timeout: Duration) -> Result<String, String> {
+pub fn get_text(url: &str, timeout: Duration) -> Result<String, Failure> {
     agent(timeout, timeout)
         .get(url)
         .call()
         .map_err(describe)?
         .into_string()
-        .map_err(|error| error.to_string())
+        // A server that answers a status and then no body is, as far as a
+        // lookup goes, as silent as one that answers nothing: asking it
+        // again only makes the next room wait for the same timeout.
+        .map_err(|error| Failure::Unreachable(error.to_string()))
 }
 
 /// Whether `GET url` answers 200 in time.

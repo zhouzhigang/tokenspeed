@@ -132,6 +132,16 @@ struct State {
 }
 
 impl State {
+    /// Every encode endpoint a staged room or a recorded connection still
+    /// points at.
+    fn endpoints_in_use(&self) -> Vec<(String, u16)> {
+        self.rooms
+            .values()
+            .filter_map(|room| room.target.clone())
+            .chain(self.connections.values().cloned())
+            .collect()
+    }
+
     /// Whether `addr` failed a lookup recently enough that another one
     /// would only make the rooms behind it wait in turn.
     fn lookups_failing(&self, addr: &str, now: Instant) -> bool {
@@ -147,6 +157,12 @@ impl State {
     /// `addr` answered: let its rooms look up again at once.
     fn lookups_answered(&mut self, addr: &str) {
         self.unanswered.remove(addr);
+    }
+
+    /// Forget the addresses whose backoff has run out: nothing else takes
+    /// an entry out again once its node stops being asked for.
+    fn retire_lookup_backoffs(&mut self, now: Instant) {
+        self.unanswered.retain(|_, until| now < *until);
     }
 
     fn fail(&mut self, room: u64, reason: impl Into<String>) {
@@ -188,8 +204,18 @@ impl Shared {
     /// The encode node's parallel sizes, fetched once a complete answer
     /// comes (`/route` may answer before the encode ranks registered).
     fn parallel(&self, addr: &str) -> Result<Parallel, String> {
-        if let Some(parallel) = self.state().parallel.get(addr).copied() {
-            return Ok(parallel);
+        {
+            let state = self.state();
+            if let Some(parallel) = state.parallel.get(addr).copied() {
+                return Ok(parallel);
+            }
+            // Only a lookup that would reach the network is skipped: sizes
+            // already fetched need none, whatever the node is doing.
+            if state.lookups_failing(addr, Instant::now()) {
+                return Err(format!(
+                    "Encode instance at bootstrap_addr {addr} is not answering lookups"
+                ));
+            }
         }
         let incomplete = || "no (complete) parallel info from bootstrap".to_owned();
         let body = http::get_text(
@@ -197,8 +223,11 @@ impl Shared {
             LOOKUP_TIMEOUT,
         )
         .map_err(|error| {
-            tracing::error!(addr, error, "EPD bootstrap /route fetch failed");
-            self.state().lookups_failed(addr, Instant::now());
+            tracing::error!(addr, %error, "EPD bootstrap /route fetch failed");
+            // A server that answered is reachable, whatever it answered.
+            if error.unreachable() {
+                self.state().lookups_failed(addr, Instant::now());
+            }
             incomplete()
         })?;
         let info: serde_json::Value = serde_json::from_str(&body).map_err(|_| incomplete())?;
@@ -220,11 +249,6 @@ impl Shared {
     /// blocks of `fanout` prefill ranks share one encode rank. The first
     /// connection to an encode rank registers this rank with it.
     fn connect(&self, room: u64, addr: &str) -> Result<((String, u16), i64), String> {
-        if self.state().lookups_failing(addr, Instant::now()) {
-            return Err(format!(
-                "Encode instance at bootstrap_addr {addr} is not answering lookups"
-            ));
-        }
         let parallel = self.parallel(addr)?;
         if self.tp_size % parallel.tp_size != 0 {
             return Err(format!(
@@ -241,13 +265,20 @@ impl Shared {
             return Ok((target, fanout));
         }
         let missing = || "no encode rank info from bootstrap".to_owned();
+        if self.state().lookups_failing(addr, Instant::now()) {
+            return Err(format!(
+                "Encode instance at bootstrap_addr {addr} is not answering lookups"
+            ));
+        }
         let body = http::get_text(
             &format!("http://{addr}/route?engine_rank={encode_rank}&target_dp_group={dp_group}"),
             LOOKUP_TIMEOUT,
         )
         .map_err(|error| {
-            tracing::error!(addr, error, "EPD bootstrap /route fetch failed");
-            self.state().lookups_failed(addr, Instant::now());
+            tracing::error!(addr, %error, "EPD bootstrap /route fetch failed");
+            if error.unreachable() {
+                self.state().lookups_failed(addr, Instant::now());
+            }
             missing()
         })?;
         let info: serde_json::Value = serde_json::from_str(&body).map_err(|_| missing())?;
@@ -405,6 +436,13 @@ impl Receiver {
                             }
                             Err(reason) => shared.state().fail(room, reason),
                         }
+                        // An encode rank nothing points at any more, which
+                        // takes nothing either, needs no queue or task.
+                        // The state stays locked across the prune, so no
+                        // room can connect to one in between.
+                        let mut state = shared.state();
+                        state.retire_lookup_backoffs(Instant::now());
+                        shared.sockets.prune(state.endpoints_in_use());
                     }
                 })?;
         }

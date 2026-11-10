@@ -322,8 +322,17 @@ pub(crate) fn decode_only(
 }
 
 /// Register a Prefill rank whose control port nothing listens on, so every
-/// message this rank sends it is refused.
+/// message this rank sends it is refused. `dp_size` ranks register one
+/// `engine_rank` each, which puts each of them in its own DP group.
 pub(crate) fn register_absent_prefill(server: &BootstrapServer) {
+    register_absent_prefill_rank(server, 0, 1);
+}
+
+pub(crate) fn register_absent_prefill_rank(
+    server: &BootstrapServer,
+    engine_rank: i64,
+    dp_size: i64,
+) {
     let closed = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -332,12 +341,12 @@ pub(crate) fn register_absent_prefill(server: &BootstrapServer) {
     };
     let body = json!({
         "role": "Prefill",
-        "world_size": 1,
-        "dp_size": 1,
+        "world_size": dp_size,
+        "dp_size": dp_size,
         "pp_size": 1,
         "rank_ip": "127.0.0.1",
         "rank_port": closed,
-        "engine_rank": 0,
+        "engine_rank": engine_rank,
         "cache_layout": layout(None),
         "cache_fields_by_stage": [FIELDS],
     });

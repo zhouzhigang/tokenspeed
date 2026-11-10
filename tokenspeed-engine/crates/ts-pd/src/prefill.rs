@@ -34,7 +34,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock,
     },
     thread,
@@ -66,6 +66,11 @@ const BOOTSTRAP_STALL: Duration = Duration::from_secs(10);
 
 /// How often an idle control-socket thread checks for shutdown.
 const SOCKET_POLL: Duration = Duration::from_millis(100);
+
+/// How many rooms closed for a cache this rank never registered may
+/// accumulate before each further one is reported. The set is not capped:
+/// see [`State::retire_unknown_cancellations`].
+const UNKNOWN_CANCELLATION_REPORT_STEP: usize = 65536;
 
 /// A Decode rank's planned registration with this rank.
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +233,10 @@ struct State {
     cancelled: HashMap<u64, HashSet<String>>,
     /// Reply only after this room's queued and executing jobs have retired.
     cancellation_replies: HashMap<(u64, String), (String, u16)>,
+    /// Rooms closed for a cache this rank never registered, and when. The
+    /// cache may still turn up, so the tombstone has to outlive a
+    /// registration already on its way; nothing retires it otherwise.
+    unknown_cancellations: HashMap<u64, Instant>,
     /// The tracked requests' rooms, by request.
     rooms_by_rid: HashMap<String, u64>,
     /// Rooms no request here has claimed, since when: a Decode rank
@@ -273,6 +282,16 @@ impl State {
             .collect()
     }
 
+    /// Every Decode endpoint a registration, a rejection or a room this
+    /// rank still answers for points at.
+    fn endpoints_in_use(&self) -> Vec<(String, u16)> {
+        self.registrations
+            .values()
+            .map(|registration| (registration.endpoint.clone(), registration.port))
+            .chain(self.cancellation_replies.values().cloned())
+            .collect()
+    }
+
     fn route_of(&self, cache_id: &str) -> Option<(String, u16)> {
         self.registrations
             .get(cache_id)
@@ -306,6 +325,40 @@ impl State {
         if !self.tracked.contains(&room) {
             self.unclaimed.entry(room).or_insert_with(Instant::now);
         }
+    }
+
+    /// Drop the timestamps whose tombstone is already gone, and report
+    /// how far the set has grown.
+    ///
+    /// The tombstones themselves are never dropped. A room closed for a
+    /// cache this rank never saw was answered without proof that the
+    /// registration and manifest it was answered ahead of had been read:
+    /// they may still be sitting in this rank's own incoming queue, and
+    /// they would reopen the room and write pages the acknowledgment
+    /// already released. Neither elapsed time nor a count bounds that
+    /// window, so neither may retire the tombstone: a cap only moves the
+    /// hazard to the room that falls off the end of it.
+    ///
+    /// The set therefore grows, by one room for every cancellation whose
+    /// registration never arrived. That is a few tens of bytes against
+    /// silent corruption of a request's cache, it only grows while
+    /// registrations are being lost, which is itself reported, and
+    /// restarting the rank clears it.
+    ///
+    /// Returns how many tombstones are held, for reporting.
+    fn retire_unknown_cancellations(&mut self) -> usize {
+        // Timestamps whose tombstone is already gone: its cache turned up
+        // after all and took the tombstone with it.
+        let stale: Vec<u64> = self
+            .unknown_cancellations
+            .keys()
+            .filter(|room| !self.cancelled.contains_key(room))
+            .copied()
+            .collect();
+        for room in stale {
+            self.unknown_cancellations.remove(&room);
+        }
+        self.unknown_cancellations.len()
     }
 
     /// Forget the rooms unclaimed for `ttl` or longer. Returns them, and the
@@ -395,6 +448,9 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
+    /// How many report steps of accumulated unknown-cache tombstones have
+    /// been reported, so each step is reported once.
+    unknown_reported: AtomicUsize,
 }
 
 impl Shared {
@@ -462,7 +518,7 @@ impl Shared {
     }
 
     fn handle_cancellation(&self, frames: &[Bytes]) {
-        let (room, cache_id) = match wire::cancellation_route(frames) {
+        let (room, cache_id, reply) = match wire::cancellation_route(frames) {
             Ok(route) => route,
             Err(error) => {
                 tracing::error!(%error, "rejecting a malformed CachePD cancellation");
@@ -471,13 +527,30 @@ impl Shared {
         };
         let active = {
             let mut state = self.state();
-            let Some(route) = state.route_of(&cache_id) else {
-                tracing::error!(room, cache_id, "cancellation names an unregistered cache");
+            // Nothing registered under this cache means nothing here can be
+            // writing its pages, so answer anyway when the sender said
+            // where: without an answer it holds those pages for good.
+            let known = state.route_of(&cache_id);
+            // A cache this rank has never seen has not passed the
+            // registration write gate at all.
+            let unknown = known.is_none();
+            let Some(route) = reply.or(known) else {
+                tracing::error!(
+                    room,
+                    cache_id,
+                    "cancellation names an unregistered cache and carries no reply address"
+                );
                 return;
             };
             let active = state.registrations.contains_key(&cache_id);
-            if active {
+            if active || unknown {
+                // Remember the room as abandoned before answering for it:
+                // a registration and manifest that arrive afterwards must
+                // not start writing pages this acknowledgment released.
                 state.cancel_room(room, Some(&cache_id));
+                if unknown {
+                    state.unknown_cancellations.insert(room, Instant::now());
+                }
             }
             state.cancellation_replies.insert((room, cache_id), route);
             active
@@ -699,6 +772,19 @@ impl Shared {
     /// Drop the rooms no request here claimed within `ttl`, telling each
     /// Decode rank that pre-allocated for one that it failed.
     fn drop_unclaimed(&self, ttl: Duration) {
+        let held = self.state().retire_unknown_cancellations();
+        if held / UNKNOWN_CANCELLATION_REPORT_STEP
+            > self
+                .unknown_reported
+                .swap(held / UNKNOWN_CANCELLATION_REPORT_STEP, Ordering::Relaxed)
+        {
+            tracing::error!(
+                rooms = held,
+                "rooms closed for caches this rank never saw are accumulating: each one is a \
+                 cancellation whose registration never arrived, and they are kept so a \
+                 registration still queued for one cannot reopen it"
+            );
+        }
         let (expired, notices) = self.state().take_unclaimed(ttl);
         if !expired.is_empty() {
             tracing::warn!(
@@ -1487,6 +1573,7 @@ impl PrefillPeer {
             layerwise: config.layerwise,
             interval_fields,
             metadata_ready: Condvar::new(),
+            unknown_reported: AtomicUsize::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -1510,6 +1597,11 @@ impl PrefillPeer {
                         if swept.elapsed() >= SOCKET_POLL {
                             swept = Instant::now();
                             shared.drop_unclaimed(unclaimed_ttl);
+                            // A Decode rank that comes back binds a fresh
+                            // control port, so the queues of the ones that
+                            // went are nobody's any more.
+                            let state = shared.state();
+                            shared.transport.sockets.prune(state.endpoints_in_use());
                         }
                         shared.flush_cancellations();
                     }

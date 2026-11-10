@@ -275,6 +275,7 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
             waiting_timeout_s=300.0,
             heartbeat_interval_s=5.0,
             heartbeat_max_failures=2,
+            release_grace_s=300.0,
         ),
     )
     assert decode.mode == "decode"

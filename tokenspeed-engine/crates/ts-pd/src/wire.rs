@@ -132,15 +132,46 @@ pub fn cancellation_frames(room: u64, cache_id: &str) -> Vec<Bytes> {
     vec![Bytes::from_static(b"Cancel"), ascii(room), ascii(cache_id)]
 }
 
+/// The same cancellation with the sender's control address, so a Prefill
+/// rank that has never heard of this cache can still answer: nothing
+/// registered means nothing can be writing the room's pages, and without
+/// an answer the Decode rank would hold them for good.
+///
+/// Sent alongside the three-frame form rather than instead of it: a rank
+/// that predates this frame set rejects a five-frame cancellation as
+/// malformed, and during a decode-first upgrade that would leave every
+/// cancelled room unanswered by a Prefill rank that is otherwise healthy,
+/// which no timeout on this side can then release.
+pub fn cancellation_frames_with_reply(
+    room: u64,
+    cache_id: &str,
+    endpoint: &str,
+    port: u16,
+) -> Vec<Bytes> {
+    vec![
+        Bytes::from_static(b"Cancel"),
+        ascii(room),
+        ascii(cache_id),
+        ascii(endpoint),
+        ascii(port),
+    ]
+}
+
 pub fn is_cancellation(frames: &[Bytes]) -> bool {
     frames
         .first()
         .is_some_and(|frame| frame.as_ref() == b"Cancel")
 }
 
-pub fn cancellation_route(frames: &[Bytes]) -> Result<(u64, String), WireError> {
-    if frames.len() != 3 || !is_cancellation(frames) {
-        return Err(error("CachePD cancellation requires exactly 3 frames"));
+/// The room and cache a cancellation names, and the address to answer it
+/// at. A peer that predates the address sends three frames and is answered
+/// through its registration instead.
+#[allow(clippy::type_complexity)]
+pub fn cancellation_route(
+    frames: &[Bytes],
+) -> Result<(u64, String, Option<(String, u16)>), WireError> {
+    if !matches!(frames.len(), 3 | 5) || !is_cancellation(frames) {
+        return Err(error("CachePD cancellation requires 3 or 5 frames"));
     }
     let room = parse_uint(&frames[1], MAX_ROOM)
         .ok_or_else(|| error("CachePD room must be canonical unsigned ASCII"))?;
@@ -150,7 +181,18 @@ pub fn cancellation_route(frames: &[Bytes]) -> Result<(u64, String), WireError> 
             "CachePD cancellation requires a Decode cache identity",
         ));
     }
-    Ok((room, cache_id))
+    let reply = if frames.len() == 5 {
+        let endpoint = text(&frames[3], "CachePD cancellation reply address")?;
+        let port = parse_uint(&frames[4], u16::MAX as u64)
+            .ok_or_else(|| error("CachePD cancellation reply port is invalid"))?;
+        if endpoint.is_empty() || endpoint.len() > 256 || port == 0 {
+            return Err(error("CachePD cancellation reply address is invalid"));
+        }
+        Some((endpoint, port as u16))
+    } else {
+        None
+    };
+    Ok((room, cache_id, reply))
 }
 
 pub fn cancellation_ack_frames(room: u64, cache_id: &str, rank: i64) -> Vec<Bytes> {
@@ -176,7 +218,7 @@ pub fn cancellation_ack(frames: &[Bytes]) -> Result<(u64, String, i64), WireErro
     }
     let mut request = frames[..3].to_vec();
     request[0] = Bytes::from_static(b"Cancel");
-    let (room, cache_id) = cancellation_route(&request)?;
+    let (room, cache_id, _) = cancellation_route(&request)?;
     let rank = parse_uint(&frames[3], i64::MAX as u64)
         .ok_or_else(|| error("CachePD cancellation rank is invalid"))?;
     Ok((room, cache_id, rank as i64))
@@ -312,10 +354,15 @@ mod tests {
 
     #[test]
     fn cancellation_and_its_retirement_ack_have_distinct_strict_formats() {
-        let request = cancellation_frames(7, "cache-a");
+        let request = cancellation_frames_with_reply(7, "cache-a", "10.0.0.1", 9000);
         assert_eq!(
             cancellation_route(&request).unwrap(),
-            (7, "cache-a".to_owned())
+            (7, "cache-a".to_owned(), Some(("10.0.0.1".to_owned(), 9000)))
+        );
+        // A peer that predates the reply address still parses.
+        assert_eq!(
+            cancellation_route(&request[..3]).unwrap(),
+            (7, "cache-a".to_owned(), None)
         );
         let ack = cancellation_ack_frames(7, "cache-a", 2);
         assert_eq!(
@@ -324,7 +371,16 @@ mod tests {
         );
         assert!(cancellation_route(&ack).is_err());
         assert!(cancellation_ack(&request).is_err());
-        assert!(cancellation_route(&cancellation_frames(7, "")).is_err());
+        assert!(
+            cancellation_route(&cancellation_frames_with_reply(7, "", "10.0.0.1", 9000)).is_err()
+        );
+        assert!(
+            cancellation_route(&cancellation_frames_with_reply(7, "cache-a", "", 9000)).is_err()
+        );
+        assert!(
+            cancellation_route(&cancellation_frames_with_reply(7, "cache-a", "10.0.0.1", 0))
+                .is_err()
+        );
         assert!(cancellation_ack(&cancellation_ack_frames(7, "cache-a", -1)).is_err());
         let mut invalid = request.clone();
         invalid[1] = Bytes::from_static(b"07");
@@ -445,12 +501,16 @@ mod tests {
     }
     #[test]
     fn a_cancellation_round_trips_and_is_never_a_preallocation() {
-        let frames = cancellation_frames(42, "10.0.0.1:5000");
+        let frames = cancellation_frames_with_reply(42, "10.0.0.1:5000", "10.0.0.2", 5001);
         assert!(is_cancellation(&frames));
         assert!(!is_registration(&frames));
         assert_eq!(
             cancellation_route(&frames),
-            Ok((42, "10.0.0.1:5000".to_owned()))
+            Ok((
+                42,
+                "10.0.0.1:5000".to_owned(),
+                Some(("10.0.0.2".to_owned(), 5001))
+            ))
         );
         // A pre-allocation starts with its room, a registration with "None":
         // neither is taken for a cancellation.
@@ -475,9 +535,10 @@ mod tests {
 
     #[test]
     fn a_malformed_cancellation_is_rejected() {
-        let short = cancellation_frames(1, "s");
-        assert!(cancellation_route(&short[..2]).is_err());
-        let mut long = cancellation_frames(1, "s");
+        let frames = cancellation_frames_with_reply(1, "s", "10.0.0.1", 5000);
+        assert!(cancellation_route(&frames[..2]).is_err());
+        assert!(cancellation_route(&frames[..4]).is_err());
+        let mut long = frames.clone();
         long.push(Bytes::new());
         assert!(cancellation_route(&long).is_err());
         // The room is a canonical unsigned integer at most `MAX_ROOM`.
@@ -492,7 +553,10 @@ mod tests {
         assert!(room(b"-1").is_err());
         assert!(room(b"").is_err());
         assert!(room(b"9223372036854775808").is_err());
-        assert_eq!(room(b"9223372036854775807"), Ok((MAX_ROOM, "s".to_owned())));
+        assert_eq!(
+            room(b"9223372036854775807"),
+            Ok((MAX_ROOM, "s".to_owned(), None))
+        );
         // The Decode session must be a non-empty ASCII text frame.
         let session = |frame: &[u8]| {
             cancellation_route(&[
@@ -504,7 +568,7 @@ mod tests {
         assert!(session(b"").is_err());
         assert!(session(&[0xff]).is_err());
         assert!(session(&[b's'; 513]).is_err());
-        assert_eq!(session(b"s"), Ok((3, "s".to_owned())));
+        assert_eq!(session(b"s"), Ok((3, "s".to_owned(), None)));
         // Another header is a pre-allocation, not a cancellation.
         assert!(
             cancellation_route(&[Bytes::from_static(b"Cancel "), ascii(1), ascii("s")]).is_err()

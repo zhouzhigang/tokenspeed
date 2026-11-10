@@ -44,8 +44,11 @@
 //! messages with it through channels.
 
 use std::{
-    collections::HashMap,
-    sync::{mpsc, Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -57,10 +60,10 @@ use zeromq::{PullSocket, PushSocket, Socket, SocketOptions, SocketRecv, SocketSe
 /// included. The peer's own queue is the only thing that waits for it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long an endpoint that failed to take a message is left alone.
-/// Messages for it are refused at once instead of queueing behind another
-/// connection attempt, so a dead rank's rooms fail on the step that finds
-/// it rather than on the next timeout.
+/// How long an endpoint that failed to take a message refuses the ones a
+/// room is waiting on, rather than queueing them behind another connection
+/// attempt: the room fails on the step that finds the peer gone instead of
+/// on the next timeout.
 const QUARANTINE: Duration = Duration::from_secs(1);
 
 /// Control messages one endpoint may have waiting. A peer this far behind
@@ -82,12 +85,34 @@ pub enum NetError {
     Port(String),
 }
 
+/// A message that never reached its peer: the room that was waiting on it,
+/// and the peer that did not take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undelivered {
+    /// The room the message belonged to.
+    pub room: u64,
+    /// The peer's host.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+}
+
 /// One control message on its way to a peer.
 struct Message {
     frames: Vec<Bytes>,
-    /// The room that must fail when the message does not arrive; `None` for
-    /// a message whose loss a later retry covers.
-    room: Option<u64>,
+    /// What to report when the message does not arrive; `None` for a
+    /// message whose loss a later retry covers.
+    tag: Option<Undelivered>,
+}
+
+/// Counts a message from the moment it is queued until the task is done
+/// with it, so a peer is never forgotten with work outstanding.
+struct Outstanding(Arc<AtomicUsize>);
+
+impl Drop for Outstanding {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// How an endpoint has been answering.
@@ -105,6 +130,14 @@ struct Health {
 struct Endpoint {
     queue: tokio::sync::mpsc::Sender<Message>,
     health: Arc<Mutex<Health>>,
+    /// Messages queued or being delivered. Counted when a message is
+    /// queued, under the same lock a prune reads it, so there is no
+    /// moment where work is outstanding but the peer looks idle.
+    outstanding: Arc<AtomicUsize>,
+    /// Set when the peer is forgotten. Closing the queue alone would let
+    /// the task drain what is left, and a message sent to the peer's fresh
+    /// queue could then overtake it.
+    evicted: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -122,7 +155,7 @@ impl Endpoint {
 pub struct Sockets {
     runtime: Runtime,
     endpoints: Mutex<HashMap<String, Endpoint>>,
-    undeliverable: Arc<Mutex<Vec<u64>>>,
+    undeliverable: Arc<Mutex<Vec<Undelivered>>>,
     port: u16,
 }
 
@@ -182,7 +215,7 @@ impl Sockets {
     /// Push `frames` to `host:port`; never waits. Returns whether the
     /// endpoint took them: a message another retry covers may be dropped.
     pub fn send(&self, host: &str, port: u16, frames: Vec<Bytes>) -> bool {
-        self.push(host, port, Message { frames, room: None })
+        self.push(host, port, Message { frames, tag: None })
     }
 
     /// Push `frames` that `room` depends on. A message the peer never took
@@ -195,14 +228,18 @@ impl Sockets {
             port,
             Message {
                 frames,
-                room: Some(room),
+                tag: Some(Undelivered {
+                    room,
+                    host: host.to_owned(),
+                    port,
+                }),
             },
         )
     }
 
-    /// The rooms whose messages did not reach their peer since the last
-    /// call. A room may repeat: every lost message reports it.
-    pub fn take_undeliverable(&self) -> Vec<u64> {
+    /// The messages that did not reach their peer since the last call. A
+    /// room may repeat: every lost message reports it.
+    pub fn take_undeliverable(&self) -> Vec<Undelivered> {
         std::mem::take(
             &mut *self
                 .undeliverable
@@ -228,14 +265,61 @@ impl Sockets {
             .failing_since
     }
 
-    /// Forget a peer: its queue closes, its task ends and its socket
-    /// closes with it. A rank that comes back binds a new port, so its old
-    /// endpoint would otherwise keep a task and a quarantine forever.
-    pub fn drop_endpoint(&self, host: &str, port: u16) {
-        self.endpoints
+    /// Forget the peers nothing points at any more that are taking nothing
+    /// anyway: a peer's task stops without sending what it had queued,
+    /// which a later queue for the same address could otherwise overtake.
+    ///
+    /// A peer a request still names is kept, however long it has been
+    /// failing. How long it has been out of reach is the evidence that
+    /// room's pages are released on, and forgetting the peer would throw
+    /// that evidence away and start the wait over.
+    ///
+    /// One that has taken every message it was given is kept as well,
+    /// even once nothing names it. `outstanding == 0` says this rank
+    /// finished sending, not that the peer finished reading: closing the
+    /// socket while something it was sent is still unread, and then
+    /// opening another to the same address, puts two connections in no
+    /// order at all, and a registration that arrives late can supersede
+    /// the cache identity that replaced it and refuse every room after.
+    /// A peer that is failing has nothing pending to invert -- its socket
+    /// is already gone and what was on it was reported lost -- so those
+    /// are the ones collected. The cost is a parked task and an idle
+    /// socket per rank that went away without ever failing a send, which
+    /// is a trade against permanently refusing a live cache.
+    pub fn prune(&self, in_use: impl IntoIterator<Item = (String, u16)>) {
+        let keep: HashSet<String> = in_use
+            .into_iter()
+            .map(|(host, port)| address(&host, port))
+            .collect();
+        let mut endpoints = self
+            .endpoints
             .lock()
-            .expect("the PD endpoint lock is poisoned")
-            .remove(&address(host, port));
+            .expect("the PD endpoint lock is poisoned");
+        let mut pruned = Vec::new();
+        endpoints.retain(|endpoint, peer| {
+            let failing = peer
+                .health
+                .lock()
+                .expect("the PD endpoint lock is poisoned")
+                .failing_since
+                .is_some();
+            // Nothing outstanding either: a message already queued or on
+            // its way must not be abandoned, nor be left to land after a
+            // later queue for the same address has started.
+            let idle = peer.outstanding.load(Ordering::Acquire) == 0;
+            if keep.contains(endpoint) || !failing || !idle {
+                return true;
+            }
+            pruned.push(peer.evicted.clone());
+            false
+        });
+        drop(endpoints);
+        for evicted in &pruned {
+            evicted.store(true, Ordering::Release);
+        }
+        if !pruned.is_empty() {
+            tracing::debug!(count = pruned.len(), "forgot unreachable PD peers");
+        }
     }
 
     /// Hand `message` to its endpoint's queue, starting the endpoint's task
@@ -250,44 +334,82 @@ impl Sockets {
         let entry = endpoints
             .entry(endpoint.clone())
             .or_insert_with(|| self.spawn(endpoint.clone()));
-        if entry.blocked(now) {
+        // Only a message a room is waiting on is refused here. One that
+        // nothing waits on, such as the failure notice a peer needs in
+        // order to fail fast itself, is queued anyway: dropping it buys
+        // nothing, and the queue's bound is what keeps a dead peer from
+        // piling up.
+        if message.tag.is_some() && entry.blocked(now) {
             tracing::debug!(endpoint, "a PD control message skipped a quarantined peer");
-            self.report(message.room);
+            self.report(message.tag);
             return false;
         }
         let message = match entry.queue.try_send(message) {
-            Ok(()) => return true,
+            Ok(()) => {
+                entry.outstanding.fetch_add(1, Ordering::Release);
+                return true;
+            }
             Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
                 tracing::warn!(endpoint, "a PD peer's control queue is full");
-                self.report(message.room);
+                self.report(message.tag);
                 return false;
             }
-            // The task ended: only an eviction closes the queue, and that
-            // removes the entry, so this is a task that stopped on its own.
+            // The task ended: only being forgotten closes the queue, and
+            // that removes the entry, so this is a task that stopped on
+            // its own, which it only does by panicking.
             Err(tokio::sync::mpsc::error::TrySendError::Closed(message)) => message,
         };
-        let replacement = self.spawn(endpoint.clone());
+        tracing::error!(endpoint, "a PD peer's task stopped on its own");
+        // Whatever it still had queued went with it and cannot be
+        // reported now, but how long its peer has been out of reach is
+        // evidence a room's pages are released on: a task that keeps
+        // dying must not keep restarting that clock.
+        let health = endpoints.get(&endpoint).map(|peer| peer.health.clone());
+        let replacement = self.spawn_with(endpoint.clone(), health);
+        let tag = message.tag.clone();
         let accepted = replacement.queue.try_send(message).is_ok();
+        if accepted {
+            replacement.outstanding.fetch_add(1, Ordering::Release);
+        }
         endpoints.insert(endpoint, replacement);
+        if !accepted {
+            self.report(tag);
+        }
         accepted
     }
 
     /// Start the task that owns one endpoint's PUSH socket.
     fn spawn(&self, endpoint: String) -> Endpoint {
+        self.spawn_with(endpoint, None)
+    }
+
+    /// Start it keeping an earlier task's record of the peer, if there is
+    /// one to keep.
+    fn spawn_with(&self, endpoint: String, kept: Option<Arc<Mutex<Health>>>) -> Endpoint {
         let (queue, mut messages) = tokio::sync::mpsc::channel::<Message>(QUEUE_DEPTH);
-        let health = Arc::new(Mutex::new(Health::default()));
+        let health = kept.unwrap_or_else(|| Arc::new(Mutex::new(Health::default())));
         let reported = health.clone();
+        let evicted = Arc::new(AtomicBool::new(false));
+        let gone = evicted.clone();
+        let outstanding = Arc::new(AtomicUsize::new(0));
+        let counted = outstanding.clone();
         let undeliverable = self.undeliverable.clone();
         self.runtime.spawn(async move {
             let mut socket = None;
             let mut dropped: u64 = 0;
             while let Some(message) = messages.recv().await {
-                let error = match timeout(
+                // Dropped at the end of every path through this body, so
+                // the count covers the delivery as well as the wait.
+                let _outstanding = Outstanding(counted.clone());
+                if gone.load(Ordering::Acquire) {
+                    return;
+                }
+                let sent = timeout(
                     SEND_TIMEOUT,
                     deliver(&endpoint, &mut socket, &message.frames),
                 )
-                .await
-                {
+                .await;
+                let error = match sent {
                     Ok(Ok(())) => {
                         *reported.lock().expect("the PD endpoint lock is poisoned") =
                             Health::default();
@@ -296,8 +418,23 @@ impl Sockets {
                     Ok(Err(error)) => error,
                     Err(_) => format!("nothing went out within {SEND_TIMEOUT:?}"),
                 };
-                // The socket may be mid-handshake or mid-frame: start the
-                // next message from a fresh one.
+                // The socket may be mid-handshake or mid-frame, and a
+                // half-written multipart leaves the stream unusable, so
+                // the next message starts from a fresh one.
+                //
+                // Replacing it is also the one place this rank can put two
+                // connections to an address in no order: a message the
+                // peer has not read yet stays on the old one while later
+                // messages travel the new one. The peer supersedes a cache
+                // identity by arrival, so a registration delayed that way
+                // can supersede the one that replaced it. The protocol has
+                // always done this on a send error; what the deadline adds
+                // is a replacement while the connection is merely slow.
+                // Ordering it properly needs a generation on the
+                // registration, which the current frame set has no room
+                // for: a rank that predates the extra frame rejects the
+                // whole message, so it would have to go out the way the
+                // cancellation does.
                 socket = None;
                 dropped += 1;
                 let now = Instant::now();
@@ -305,31 +442,37 @@ impl Sockets {
                 health.failing_since.get_or_insert(now);
                 health.blocked_until = Some(now + QUARANTINE);
                 drop(health);
-                if let Some(room) = message.room {
+                let room = message.tag.as_ref().map(|tag| tag.room);
+                if let Some(tag) = message.tag {
                     undeliverable
                         .lock()
                         .expect("the PD undeliverable lock is poisoned")
-                        .push(room);
+                        .push(tag);
                 }
                 tracing::warn!(
                     endpoint,
                     error,
                     dropped,
-                    room = message.room,
+                    room,
                     "a PD control message did not go out"
                 );
             }
         });
-        Endpoint { queue, health }
+        Endpoint {
+            queue,
+            health,
+            outstanding,
+            evicted,
+        }
     }
 
-    /// Record that a room's message never left this rank.
-    fn report(&self, room: Option<u64>) {
-        if let Some(room) = room {
+    /// Record that a message never left this rank.
+    fn report(&self, tag: Option<Undelivered>) {
+        if let Some(tag) = tag {
             self.undeliverable
                 .lock()
                 .expect("the PD undeliverable lock is poisoned")
-                .push(room);
+                .push(tag);
         }
     }
 }
@@ -402,6 +545,11 @@ pub fn parse_uint(frame: &[u8], maximum: u64) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// The rooms a batch of undelivered messages names.
+    fn rooms(lost: Vec<Undelivered>) -> Vec<u64> {
+        lost.into_iter().map(|lost| lost.room).collect()
+    }
+
     /// A port nothing listens on: a connection there is refused at once.
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -449,9 +597,13 @@ mod tests {
         assert!(sender.send("127.0.0.1", receiver.port(), vec![ascii(99)]));
         let frames = received.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(frames, [Bytes::from_static(b"99")]);
-        // One shared queue would hold this behind all eight dead sends.
+        // One shared queue would hold this behind all eight dead sends,
+        // which the receive above would already have timed out on. The
+        // bound is generous on purpose: it is here to catch a return to
+        // one queue, not to measure a loopback handshake on a busy
+        // machine.
         assert!(
-            queued.elapsed() < SEND_TIMEOUT,
+            queued.elapsed() < 4 * SEND_TIMEOUT,
             "the healthy peer waited {:?}",
             queued.elapsed()
         );
@@ -479,20 +631,67 @@ mod tests {
         let mut reported = Vec::new();
         while reported.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
-            reported = sender.take_undeliverable();
+            reported = rooms(sender.take_undeliverable());
         }
         assert_eq!(reported, [7]);
+        // Named with its peer, so a route can be invalidated even once the
+        // room itself has been forgotten.
+        assert!(!sender.send_for_room("127.0.0.1", dead, 9, vec![ascii(9)]));
+        assert_eq!(
+            sender.take_undeliverable(),
+            [Undelivered {
+                room: 9,
+                host: "127.0.0.1".to_owned(),
+                port: dead,
+            }]
+        );
         // The peer is provably out of reach, which is what lets a room's
         // pages go back without its stop acknowledgment.
         assert!(sender.failing_since("127.0.0.1", dead).is_some());
         // Quarantined: the next room is refused here instead of waiting for
         // another connection attempt to be given up on.
         assert!(!sender.send_for_room("127.0.0.1", dead, 8, vec![ascii(8)]));
-        assert_eq!(sender.take_undeliverable(), [8]);
+        assert_eq!(rooms(sender.take_undeliverable()), [8]);
     }
 
     #[test]
-    fn a_dropped_peer_leaves_no_quarantine_behind() {
+    fn a_peer_with_work_queued_is_not_forgotten() {
+        let sender = sender();
+        let dead = closed_port();
+        // Each message occupies the task for a whole deadline, so the rest
+        // are still queued when the first one is given up on.
+        for room in 1..=3 {
+            assert!(sender.send_for_room("127.0.0.1", dead, room, vec![ascii(room)]));
+        }
+        let deadline = Instant::now() + 8 * SEND_TIMEOUT;
+        let mut reported = Vec::new();
+        while reported.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            reported.extend(rooms(sender.take_undeliverable()));
+        }
+        assert_eq!(reported, [1], "the first message must be given up on");
+        // Nothing points at it and it is taking nothing, but it still has
+        // work: forgetting it would abandon messages their rooms are
+        // waiting to hear about.
+        sender.prune([]);
+        assert!(sender.failing_since("127.0.0.1", dead).is_some());
+        while reported.len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            reported.extend(rooms(sender.take_undeliverable()));
+        }
+        assert_eq!(reported, [1, 2, 3]);
+        // Idle and empty now: nothing is lost by forgetting it. The last
+        // report is published just before the task lets go of it, so this
+        // takes one prune or two.
+        while sender.failing_since("127.0.0.1", dead).is_some() && Instant::now() < deadline {
+            sender.prune([]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sender.failing_since("127.0.0.1", dead), None);
+    }
+
+    #[test]
+    fn a_peer_nothing_points_at_is_forgotten_once_it_takes_nothing() {
         let sender = sender();
         let dead = closed_port();
         assert!(sender.send_for_room("127.0.0.1", dead, 1, vec![ascii(1)]));
@@ -500,11 +699,35 @@ mod tests {
         while sender.take_undeliverable().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!sender.send("127.0.0.1", dead, vec![ascii(2)]));
-        sender.drop_endpoint("127.0.0.1", dead);
-        // A rank that comes back binds a new port, but an endpoint reused
-        // after an eviction starts from a clean queue either way.
-        assert!(sender.send("127.0.0.1", dead, vec![ascii(3)]));
+        // How long it has been out of reach is the evidence a room's pages
+        // are released on, so a peer a request still names is kept.
+        sender.prune([("127.0.0.1".to_owned(), dead)]);
+        assert!(sender.failing_since("127.0.0.1", dead).is_some());
+        // The report is published just before the task lets go of the
+        // message, so this takes one prune or two.
+        while sender.failing_since("127.0.0.1", dead).is_some() && Instant::now() < deadline {
+            sender.prune([]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sender.failing_since("127.0.0.1", dead), None);
+    }
+
+    #[test]
+    fn a_peer_that_answers_is_kept_by_a_prune() {
+        let (receiver, received) = receiver();
+        let sender = sender();
+        assert!(sender.send("127.0.0.1", receiver.port(), vec![ascii(1)]));
+        received.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Finishing the sending is not the peer finishing the reading:
+        // replacing this socket could let a later message overtake one it
+        // has not read, so a peer that takes what it is given is kept.
+        sender.prune([]);
+        assert_eq!(sender.failing_since("127.0.0.1", receiver.port()), None);
+        assert!(sender.send("127.0.0.1", receiver.port(), vec![ascii(2)]));
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(10)).unwrap(),
+            [ascii(2)]
+        );
     }
 
     #[test]

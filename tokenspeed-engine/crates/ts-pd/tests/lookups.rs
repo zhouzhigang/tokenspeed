@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ts_pd::{BootstrapInfo, TransferPeer};
+use ts_pd::{BootstrapInfo, PdEvent, TransferPeer};
 
 #[path = "../src/tests_support.rs"]
 mod native;
@@ -96,5 +96,63 @@ fn a_node_that_answers_no_lookup_fails_the_rooms_behind_it_at_once() {
     assert!(
         second * 4 < first,
         "the second room waited {second:?} after the first waited {first:?}"
+    );
+}
+
+/// The backoff must only skip a lookup that would reach the network. A
+/// node whose route and ranks are already known needs none, so one rank's
+/// failed lookup must not refuse the rooms that are already connected.
+#[test]
+fn a_failed_lookup_does_not_refuse_rooms_whose_route_is_already_known() {
+    let library = native::NativeLibrary::new();
+    let destination = vec![0u8; BYTES];
+    let (mut mesh, group) = single_rank();
+    let (mut decode, _outbox, server, bootstrap) =
+        decode_only(library.path().to_owned(), &destination, NO_FORCED_RELEASE);
+    // Two DP groups, so a room in the second one needs a lookup of its own.
+    register_absent_prefill_rank(&server, 0, 2);
+    register_absent_prefill_rank(&server, 1, 2);
+    let in_group = |group: u64| BootstrapInfo {
+        room: 4242 + group,
+        ..bootstrap.clone()
+    };
+    assert_eq!(in_group(0).room % 2, 0, "the first room's DP group");
+
+    // Learn the route and the first group's rank.
+    decode.register("known", &in_group(0)).unwrap();
+    assert_eq!(
+        next_event(&mut decode, &mut mesh, &group),
+        PdEvent::Bootstrapped("known".to_owned())
+    );
+
+    // The bootstrap server goes away: a room in the other group has to look
+    // its rank up, fails, and marks the node as answering nothing.
+    drop(server);
+    decode.register("unknown", &in_group(1)).unwrap();
+    // Another room is still in flight here, so wait for this one's events
+    // rather than for the peer to go idle.
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.contains(&PdEvent::Stopped("unknown".to_owned())) {
+        seen.extend(decode.poll(&mut mesh, &group).unwrap());
+        assert!(
+            Instant::now() < deadline,
+            "the room never retired: {seen:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        seen,
+        [
+            PdEvent::Failed("unknown".to_owned()),
+            PdEvent::Stopped("unknown".to_owned())
+        ]
+    );
+
+    // A further room in the first group needs no lookup at all.
+    decode.register("still_known", &in_group(2)).unwrap();
+    assert_eq!(
+        next_event(&mut decode, &mut mesh, &group),
+        PdEvent::Bootstrapped("still_known".to_owned())
     );
 }

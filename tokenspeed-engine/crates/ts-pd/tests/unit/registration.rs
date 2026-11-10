@@ -68,6 +68,7 @@ fn shared(native: &NativeLibrary) -> Shared {
         layerwise: None,
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
+        unknown_reported: AtomicUsize::new(0),
     }
 }
 
@@ -177,7 +178,12 @@ fn cancellation_survives_the_unclaimed_ttl_until_its_cache_is_retired() {
     let peer = shared(&native);
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
-    peer.handle_cancellation(&wire::cancellation_frames(1, "cache-a"));
+    peer.handle_cancellation(&wire::cancellation_frames_with_reply(
+        1,
+        "cache-a",
+        "127.0.0.1",
+        41001,
+    ));
     peer.drop_unclaimed(Duration::ZERO);
     assert_eq!(peer.state().rooms.get(1), None);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
@@ -218,7 +224,12 @@ fn a_cancelled_room_stays_closed_until_every_decode_cache_retires() {
     register_rank("cache-b", "127.0.0.1:41002", 42002, 1);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
     assert_eq!(preallocate(&peer, "cache-b", 1), Ok(()));
-    peer.handle_cancellation(&wire::cancellation_frames(1, "cache-a"));
+    peer.handle_cancellation(&wire::cancellation_frames_with_reply(
+        1,
+        "cache-a",
+        "127.0.0.1",
+        41001,
+    ));
     peer.drop_unclaimed(Duration::ZERO);
     register_rank("next-a", "127.0.0.1:41001", 42001, 0);
     assert!(peer.state().cancelled.contains_key(&1));
@@ -228,4 +239,107 @@ fn a_cancelled_room_stays_closed_until_every_decode_cache_retires() {
     assert!(peer.state().cancelled.is_empty());
     assert!(preallocate(&peer, "cache-a", 1).is_err());
     assert!(preallocate(&peer, "cache-b", 1).is_err());
+}
+
+/// A Decode rank holds a room's pages until every writer says it stopped.
+/// A rank that never heard of that cache can say so, and must, or the pages
+/// are held for good.
+#[test]
+fn a_cancellation_for_an_unknown_cache_is_acknowledged_at_its_reply_address() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (incoming, answers) = mpsc::channel();
+    let decode = crate::net::Sockets::start("127.0.0.1", incoming).unwrap();
+    peer.handle_cancellation(&wire::cancellation_frames_with_reply(
+        7,
+        "never-registered",
+        "127.0.0.1",
+        decode.port(),
+    ));
+    let frames = answers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an unknown cache must still be answered");
+    assert_eq!(
+        wire::cancellation_ack(&frames).unwrap(),
+        (7, "never-registered".to_owned(), 0)
+    );
+}
+
+/// Without a reply address there is nowhere to answer, and the rank must
+/// not invent one.
+#[test]
+fn a_cancellation_for_an_unknown_cache_without_a_reply_address_is_dropped() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let full = wire::cancellation_frames_with_reply(7, "never-registered", "127.0.0.1", 1);
+    peer.handle_cancellation(&full[..3]);
+    assert!(peer.state().cancellation_replies.is_empty());
+    assert!(!peer.state().cancelled.contains_key(&7));
+}
+
+/// The tombstone a forced acknowledgment leaves behind is never retired:
+/// the registration it was answered ahead of may still be unread here, and
+/// neither elapsed time nor a count bounds that window.
+#[test]
+fn a_tombstone_for_an_unknown_cache_is_never_retired() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (incoming, _answers) = mpsc::channel();
+    let decode = crate::net::Sockets::start("127.0.0.1", incoming).unwrap();
+    peer.handle_cancellation(&wire::cancellation_frames_with_reply(
+        1,
+        "never-registered",
+        "127.0.0.1",
+        decode.port(),
+    ));
+    assert!(peer.state().cancelled.contains_key(&1));
+
+    // A sweep reports how many are held and retires none of them.
+    let mut state = peer.state();
+    let base = Instant::now() - Duration::from_secs(86_400);
+    for room in 2..=64 {
+        state.unknown_cancellations.insert(room, base);
+        state
+            .cancelled
+            .insert(room, HashSet::from(["never-registered".to_owned()]));
+    }
+    assert_eq!(state.retire_unknown_cancellations(), 64);
+    assert!(state.cancelled.contains_key(&1));
+    assert!(state.cancelled.contains_key(&64));
+
+    // Only a timestamp whose tombstone is already gone is dropped: its
+    // cache turned up after all and took the tombstone with it.
+    state.cancelled.remove(&64);
+    assert_eq!(state.retire_unknown_cancellations(), 63);
+    assert!(!state.unknown_cancellations.contains_key(&64));
+}
+
+/// A rank that predates the reply address rejects a five-frame
+/// cancellation, so the plain form has to keep working on its own: a
+/// cancelled room must still be answered for a cache the rank knows.
+#[test]
+fn the_plain_cancellation_is_answered_without_a_reply_address() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (incoming, answers) = mpsc::channel();
+    let decode = crate::net::Sockets::start("127.0.0.1", incoming).unwrap();
+    let session = format!("127.0.0.1:{}", decode.port());
+    register(&peer, "cache-a", &session, decode.port());
+    assert_eq!(preallocate(&peer, "cache-a", 5), Ok(()));
+    peer.handle_cancellation(&wire::cancellation_frames(5, "cache-a"));
+    // A pre-allocation also reports the room's state, so take the
+    // acknowledgment out of the stream.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ack = loop {
+        let frames = answers
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("a known cache is answered through its registration");
+        if wire::is_cancellation_ack(&frames) {
+            break frames;
+        }
+    };
+    assert_eq!(
+        wire::cancellation_ack(&ack).unwrap(),
+        (5, "cache-a".to_owned(), 0)
+    );
 }

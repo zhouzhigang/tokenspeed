@@ -72,6 +72,15 @@ fn pages_go_back_after_the_grace_when_the_writer_is_gone() {
         "the pages went back after only {:?}",
         admitted.elapsed()
     );
+    // And not much later either: the grace is what releases them, which
+    // `pages_stay_pinned_without_a_grace` pins down from the other side -
+    // the same fixture with no grace never releases at all, so no
+    // acknowledgment can be reaching this room.
+    assert!(
+        admitted.elapsed() < 8 * GRACE,
+        "the pages took {:?} to go back",
+        admitted.elapsed()
+    );
 }
 
 #[test]
