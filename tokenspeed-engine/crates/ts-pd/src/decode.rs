@@ -304,9 +304,19 @@ impl State {
     /// The Prefill node at bootstrap address `addr` is lost: forget its
     /// route and its connections, and fail its unfinished rooms. Returns how
     /// many failed.
-    fn lose_node(&mut self, addr: &str) -> usize {
-        self.connections
-            .retain(|(connected, _, _), _| connected != addr);
+    fn lose_node(&mut self, addr: &str) -> (usize, Vec<(String, u16)>) {
+        let mut endpoints = Vec::new();
+        self.connections.retain(|(connected, _, _), targets| {
+            if connected == addr {
+                endpoints.extend(
+                    targets
+                        .iter()
+                        .map(|target| (target.host.clone(), target.port)),
+                );
+                return false;
+            }
+            true
+        });
         self.routes.remove(addr);
         let rooms = self.addr_rooms.remove(addr).unwrap_or_default();
         let mut affected = 0;
@@ -324,7 +334,7 @@ impl State {
             );
             affected += 1;
         }
-        affected
+        (affected, endpoints)
     }
 
     fn clear(&mut self, room: u64, addr: &str) {
@@ -487,10 +497,12 @@ impl Shared {
             // Enqueue registration while holding the incarnation lock. A
             // room's pre-allocation follows on this same socket.
             let session_id = self.transport.session_id();
+            let mut refused = Vec::new();
             for target in targets.iter() {
-                self.transport.sockets.send(
+                if !self.transport.sockets.send_for_room(
                     &target.host,
                     target.port,
+                    room,
                     wire::registration_frames(
                         &self.local_ip,
                         self.transport.sockets.port(),
@@ -501,7 +513,17 @@ impl Shared {
                         self.tp_size,
                         self.tp_rank,
                     ),
-                );
+                ) {
+                    refused.push(join_host_port(&target.host, target.port));
+                }
+            }
+            if !refused.is_empty() {
+                // Leave the connection unrecorded: the next room registers
+                // again rather than send a manifest to a rank that never
+                // learned where this cache is.
+                return Err(format!(
+                    "Could not register this cache with prefill rank(s) {refused:?}"
+                ));
             }
             state.connections.insert(key, targets.clone());
         }
@@ -511,9 +533,38 @@ impl Shared {
         Ok(())
     }
 
+    /// A room whose registration or manifest never reached a Prefill rank:
+    /// fail it, and make the next room register again, since a rank may
+    /// have missed the registration that named this cache.
+    fn undeliverable(&self, room: u64) {
+        let mut state = self.state();
+        if !state.tracked.contains(&room) || state.rooms.get(room) == Some(TransferPoll::Success) {
+            return;
+        }
+        let addr = state
+            .addr_rooms
+            .iter()
+            .find(|(_, rooms)| rooms.contains(&room))
+            .map(|(addr, _)| addr.clone());
+        if let Some(addr) = addr {
+            state
+                .connections
+                .retain(|(connected, _, _), _| *connected != addr);
+        }
+        state.fail(
+            room,
+            "A PD control message for this request did not reach its prefill rank",
+        );
+    }
+
     /// Fail every unfinished room reading from a lost Prefill node.
     fn lose_node(&self, addr: &str) {
-        let affected = self.state().lose_node(addr);
+        let (affected, endpoints) = self.state().lose_node(addr);
+        // A rank that comes back binds a fresh port, so nothing will ever
+        // drain these queues again.
+        for (host, port) in endpoints {
+            self.transport.sockets.drop_endpoint(&host, port);
+        }
         if let Some(metrics) = &self.metrics {
             for _ in 0..affected {
                 metrics.record_failure();
@@ -657,9 +708,9 @@ impl DecodeOutbox {
             tracing::debug!(rid, room, "not pre-allocating an ended request");
             return;
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
+        // Record the admission only once there is somewhere to send its
+        // manifest: a room marked admitted with no writer to acknowledge
+        // its stop would keep its pages for good.
         let targets = state.targets.get(&room).cloned();
         let Some(targets) = targets else {
             tracing::warn!(
@@ -667,18 +718,37 @@ impl DecodeOutbox {
                 room,
                 "a request without a route reached its remote prefill"
             );
+            state.fail(room, "No prefill route for this request's KV manifest");
             return;
         };
+        state.admissions.insert(room, request_pool_index);
+        state.waiting_since.insert(room, Instant::now());
+        state.rooms.update(room, TransferPoll::WaitingForInput);
+        let mut refused = Vec::new();
         for target in targets.iter() {
-            self.shared.transport.sockets.send(
+            if !self.shared.transport.sockets.send_for_room(
                 &target.host,
                 target.port,
+                room,
                 wire::preallocation_frames(
                     room,
                     &state.cache_id,
                     (!target.is_dummy).then_some(manifest),
                 ),
+            ) {
+                refused.push(join_host_port(&target.host, target.port));
+            }
+        }
+        if !refused.is_empty() {
+            // No rank writes without its manifest, and a rank that got one
+            // may: fail the room here and let the cancellation retire the
+            // pages, rather than wait out the KV timeout.
+            tracing::warn!(rid, room, ?refused, "pre-allocation refused");
+            state.fail(
+                room,
+                format!("Could not send the KV manifest to prefill rank(s) {refused:?}"),
             );
+            return;
         }
         tracing::debug!(rid, room, "pre-allocation sent");
     }
@@ -878,6 +948,11 @@ impl TransferPeer for DecodePeer {
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
+        // A control message that never left this rank is not a failure any
+        // peer will report, so fail the rooms that were waiting on one.
+        for room in self.shared.transport.sockets.take_undeliverable() {
+            self.shared.undeliverable(room);
+        }
         if self.order.is_empty() {
             return Ok(Vec::new());
         }
@@ -1223,7 +1298,9 @@ mod tests {
                 .connections
                 .insert((addr.to_owned(), 0, vec![0, 1]), Arc::new(Vec::new()));
         }
-        assert_eq!(state.lose_node("host:80"), 1);
+        let (affected, endpoints) = state.lose_node("host:80");
+        assert_eq!(affected, 1);
+        assert!(endpoints.is_empty(), "the fixture registers no targets");
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
         assert_eq!(state.rooms.get(2), Some(TransferPoll::Bootstrapped));
         let kept: Vec<&str> = state
