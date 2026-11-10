@@ -66,6 +66,12 @@ const SOCKET_POLL: Duration = Duration::from_millis(100);
 /// How long a bootstrap-server lookup may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a Prefill node that answered no lookup is taken at its word.
+/// One thread runs every room's lookups in turn, so without this the rooms
+/// of a healthy node wait out a lost node's timeouts, once per room and
+/// once per rank of it.
+const LOOKUP_BACKOFF: Duration = Duration::from_secs(5);
+
 /// A fresh cache must never inherit the identity of a reused transport address.
 fn new_cache_id() -> std::io::Result<String> {
     let mut random = [0u8; 16];
@@ -149,9 +155,28 @@ struct State {
     /// Bootstrap address -> its route; the addresses the heartbeat watches.
     routes: HashMap<String, Arc<PrefillRoute>>,
     connections: HashMap<ConnectionKey, Arc<Vec<Target>>>,
+    /// Bootstrap address -> until when its lookups are taken as failing.
+    unanswered: HashMap<String, Instant>,
 }
 
 impl State {
+    /// Whether `addr` failed a lookup recently enough that another one
+    /// would only make the rooms behind it wait in turn.
+    fn lookups_failing(&self, addr: &str, now: Instant) -> bool {
+        self.unanswered.get(addr).is_some_and(|until| now < *until)
+    }
+
+    /// `addr` answered nothing: hold its rooms off for [`LOOKUP_BACKOFF`].
+    fn lookups_failed(&mut self, addr: &str, now: Instant) {
+        self.unanswered
+            .insert(addr.to_owned(), now + LOOKUP_BACKOFF);
+    }
+
+    /// `addr` answered: let its rooms look up again at once.
+    fn lookups_answered(&mut self, addr: &str) {
+        self.unanswered.remove(addr);
+    }
+
     /// Fail a tracked room; an untracked one has nothing to fail.
     fn fail(&mut self, room: u64, reason: impl Into<String>) {
         if !self.tracked.contains(&room) {
@@ -305,6 +330,7 @@ impl State {
     /// route and its connections, and fail its unfinished rooms. Returns how
     /// many failed.
     fn lose_node(&mut self, addr: &str) -> (usize, Vec<(String, u16)>) {
+        self.lookups_failed(addr, Instant::now());
         let mut endpoints = Vec::new();
         self.connections.retain(|(connected, _, _), targets| {
             if connected == addr {
@@ -421,12 +447,16 @@ impl Shared {
         )
         .map_err(|error| {
             tracing::error!(addr, error, "cannot fetch the prefill parallel info");
+            self.state().lookups_failed(addr, Instant::now());
             format!("Could not fetch prefill parallel info from bootstrap_addr: {addr}")
         })?;
         let route = Arc::new(
             plan_route(&info, &self.layout, self.tp_size, self.tp_rank).map_err(|error| error.0)?,
         );
-        self.state().routes.insert(addr.to_owned(), route.clone());
+        let mut state = self.state();
+        state.lookups_answered(addr);
+        state.routes.insert(addr.to_owned(), route.clone());
+        drop(state);
         Ok(route)
     }
 
@@ -438,6 +468,11 @@ impl Shared {
             let state = self.state();
             if !state.tracked.contains(&room) || state.cancellations.contains_key(&room) {
                 return Ok(());
+            }
+            if state.lookups_failing(addr, Instant::now()) {
+                return Err(format!(
+                    "Prefill instance at bootstrap_addr {addr} is not answering lookups"
+                ));
             }
             state.cache_id.clone()
         };
@@ -465,6 +500,7 @@ impl Shared {
                     )
                     .map_err(|error| {
                         tracing::error!(addr, rank, error, "cannot fetch a prefill rank");
+                        self.state().lookups_failed(addr, Instant::now());
                         lookup_failed()
                     })?;
                     let info: serde_json::Value =
@@ -591,6 +627,7 @@ impl Shared {
                     *count = 0;
                     // Drop the rooms that ended.
                     let mut state = self.state();
+                    state.lookups_answered(&addr);
                     let State {
                         rooms, addr_rooms, ..
                     } = &mut *state;

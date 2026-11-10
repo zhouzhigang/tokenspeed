@@ -51,6 +51,11 @@ use crate::{
 /// How long a bootstrap-server lookup may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long an encode node that answered no lookup is taken at its word.
+/// One thread runs every room's lookups in turn, so without this the rooms
+/// of a healthy node wait out a lost node's timeouts.
+const LOOKUP_BACKOFF: Duration = Duration::from_secs(5);
+
 /// How long a failed item's slot waits before another receive: longer than
 /// any write the encode node may still have in flight.
 const QUARANTINE: Duration = Duration::from_secs(10);
@@ -122,9 +127,28 @@ struct State {
     /// (bootstrap address, DP group, encode rank) -> the encode rank's
     /// control address; registered with once.
     connections: HashMap<(String, i64, i64), (String, u16)>,
+    /// Bootstrap address -> until when its lookups are taken as failing.
+    unanswered: HashMap<String, Instant>,
 }
 
 impl State {
+    /// Whether `addr` failed a lookup recently enough that another one
+    /// would only make the rooms behind it wait in turn.
+    fn lookups_failing(&self, addr: &str, now: Instant) -> bool {
+        self.unanswered.get(addr).is_some_and(|until| now < *until)
+    }
+
+    /// `addr` answered nothing: hold its rooms off for [`LOOKUP_BACKOFF`].
+    fn lookups_failed(&mut self, addr: &str, now: Instant) {
+        self.unanswered
+            .insert(addr.to_owned(), now + LOOKUP_BACKOFF);
+    }
+
+    /// `addr` answered: let its rooms look up again at once.
+    fn lookups_answered(&mut self, addr: &str) {
+        self.unanswered.remove(addr);
+    }
+
     fn fail(&mut self, room: u64, reason: impl Into<String>) {
         if let Some(entry) = self.rooms.get_mut(&room) {
             entry.status = TransferPoll::Failed;
@@ -174,6 +198,7 @@ impl Shared {
         )
         .map_err(|error| {
             tracing::error!(addr, error, "EPD bootstrap /route fetch failed");
+            self.state().lookups_failed(addr, Instant::now());
             incomplete()
         })?;
         let info: serde_json::Value = serde_json::from_str(&body).map_err(|_| incomplete())?;
@@ -184,7 +209,10 @@ impl Shared {
         if parallel.tp_size <= 0 || parallel.dp_size <= 0 {
             return Err(incomplete());
         }
-        self.state().parallel.insert(addr.to_owned(), parallel);
+        let mut state = self.state();
+        state.lookups_answered(addr);
+        state.parallel.insert(addr.to_owned(), parallel);
+        drop(state);
         Ok(parallel)
     }
 
@@ -192,6 +220,11 @@ impl Shared {
     /// blocks of `fanout` prefill ranks share one encode rank. The first
     /// connection to an encode rank registers this rank with it.
     fn connect(&self, room: u64, addr: &str) -> Result<((String, u16), i64), String> {
+        if self.state().lookups_failing(addr, Instant::now()) {
+            return Err(format!(
+                "Encode instance at bootstrap_addr {addr} is not answering lookups"
+            ));
+        }
         let parallel = self.parallel(addr)?;
         if self.tp_size % parallel.tp_size != 0 {
             return Err(format!(
@@ -214,6 +247,7 @@ impl Shared {
         )
         .map_err(|error| {
             tracing::error!(addr, error, "EPD bootstrap /route fetch failed");
+            self.state().lookups_failed(addr, Instant::now());
             missing()
         })?;
         let info: serde_json::Value = serde_json::from_str(&body).map_err(|_| missing())?;
@@ -223,7 +257,7 @@ impl Shared {
             .ok_or_else(missing)?;
         // The encode rank pushes this rank's statuses to the registered
         // socket; the pointers are informational.
-        self.sockets.send(
+        if !self.sockets.send(
             &host,
             port,
             registration_frames(
@@ -233,7 +267,15 @@ impl Shared {
                 0,
                 0,
             ),
-        );
+        ) {
+            // Leave the connection unrecorded: the next room registers
+            // again rather than ask for rows from a rank that never
+            // learned where to push them.
+            return Err(format!(
+                "Could not register with encode rank {}",
+                join_host_port(&host, port)
+            ));
+        }
         self.state().connections.insert(key, (host.clone(), port));
         Ok(((host, port), fanout))
     }
