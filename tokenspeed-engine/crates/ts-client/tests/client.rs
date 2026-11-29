@@ -500,3 +500,22 @@ async fn a_scheduler_takes_no_encode_requests() {
     let error = client.encode(encode_request("item-0")).await.unwrap_err();
     assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
 }
+
+#[tokio::test]
+async fn wait_closed_reports_an_engine_shutdown() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    // The supervisor waits without submitting a request of its own.
+    let waiter = client.wait_closed();
+    engines[0].shut_down();
+    let reason = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the close reaches the waiter");
+    assert_eq!(reason, StreamError::EngineDead);
+    // The reason is sticky, and a repeat call returns it without waiting.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+            .await
+            .expect("a closed client answers at once"),
+        StreamError::EngineDead
+    );
+}
