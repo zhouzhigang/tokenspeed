@@ -505,12 +505,25 @@ async fn a_scheduler_takes_no_encode_requests() {
 async fn wait_closed_reports_an_engine_shutdown() {
     let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     assert_eq!(client.closed(), None);
-    // The supervisor waits without submitting a request of its own. Several
-    // waiters must all see the same close.
-    let first = client.wait_closed();
-    let second = client.wait_closed();
+    // Subscribe both waiters before the close so the notification path, not
+    // just the stored-value path, is exercised. The timeout turns a lost
+    // wakeup into a failure instead of a hung test.
+    let client = std::sync::Arc::new(client);
+    let first = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    let second = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
     engines[0].shut_down();
-    let (first, second) = tokio::join!(first, second);
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .expect("the close reaches every waiter");
     assert_eq!(first, StreamError::EngineDead);
     assert_eq!(second, StreamError::EngineDead);
     assert_eq!(client.closed(), Some(StreamError::EngineDead));

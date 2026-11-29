@@ -429,11 +429,11 @@ impl Shared {
                 true
             }
         };
-        // Only the first close reason wins; later ones arrived after every
-        // stream had already ended. A send error means nobody is waiting.
+        // Only the first close reason wins; later closes arrived after every
+        // stream had already ended.
         if first {
-            // `send` drops the value when nobody is subscribed yet; the close
-            // must be remembered for whoever subscribes later.
+            // `send_replace` stores the reason even when nobody is subscribed
+            // yet, so a supervisor that subscribes later still sees it.
             self.closed_tx.send_replace(Some(reason.clone()));
         }
         // Dropping a waiter ends its operation with the reason.
