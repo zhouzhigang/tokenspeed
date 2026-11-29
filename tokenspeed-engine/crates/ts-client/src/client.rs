@@ -432,7 +432,9 @@ impl Shared {
         // Only the first close reason wins; later ones arrived after every
         // stream had already ended. A send error means nobody is waiting.
         if first {
-            let _ = self.closed_tx.send(Some(reason.clone()));
+            // `send` drops the value when nobody is subscribed yet; the close
+            // must be remembered for whoever subscribes later.
+            self.closed_tx.send_replace(Some(reason.clone()));
         }
         // Dropping a waiter ends its operation with the reason.
         lock(&self.controls).clear();
@@ -496,7 +498,7 @@ impl ClientListener {
                 load: Mutex::new(EngineLoad::default()),
             })
             .collect();
-        let (closed_tx, _closed_rx) = watch::channel(None);
+        let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             engines,
             first_engine_index: config.first_engine_index,
@@ -582,11 +584,20 @@ impl EngineClient {
                 return reason;
             }
             if closed.changed().await.is_err() {
-                // The sender only disappears with the client itself; report
-                // the same reason the drop path publishes.
+                // Unreachable while this future borrows the client (the
+                // sender lives in `Shared`), but keep the drop contract.
                 return StreamError::ClientClosed;
             }
         }
+    }
+
+    /// Why this client is closed, if it is.
+    ///
+    /// This is the non-blocking form of [`Self::wait_closed`]: a supervisor
+    /// checks it when it already has to make a shutdown decision, such as
+    /// choosing how long to let the engine process exit before killing it.
+    pub fn closed(&self) -> Option<StreamError> {
+        self.shared.closed()
     }
 
     /// Submit a request and return its output stream.

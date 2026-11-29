@@ -504,18 +504,52 @@ async fn a_scheduler_takes_no_encode_requests() {
 #[tokio::test]
 async fn wait_closed_reports_an_engine_shutdown() {
     let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
-    // The supervisor waits without submitting a request of its own.
-    let waiter = client.wait_closed();
+    assert_eq!(client.closed(), None);
+    // The supervisor waits without submitting a request of its own. Several
+    // waiters must all see the same close.
+    let first = client.wait_closed();
+    let second = client.wait_closed();
     engines[0].shut_down();
-    let reason = tokio::time::timeout(Duration::from_secs(5), waiter)
-        .await
-        .expect("the close reaches the waiter");
-    assert_eq!(reason, StreamError::EngineDead);
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first, StreamError::EngineDead);
+    assert_eq!(second, StreamError::EngineDead);
+    assert_eq!(client.closed(), Some(StreamError::EngineDead));
     // The reason is sticky, and a repeat call returns it without waiting.
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
             .await
             .expect("a closed client answers at once"),
+        StreamError::EngineDead
+    );
+}
+
+#[tokio::test]
+async fn wait_closed_remembers_a_close_that_preceded_the_waiter() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    engines[0].shut_down();
+    // Probe until the closure is visible, so it is guaranteed to predate the
+    // first `wait_closed` subscription. Subscribing afterwards must still see
+    // the remembered reason instead of waiting forever.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut probe = 0;
+        loop {
+            let rid = format!("probe-{probe}");
+            probe += 1;
+            if matches!(
+                client.generate(request(&rid, Some(1))).await,
+                Err(Error::Unavailable(StreamError::EngineDead))
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the engine shutdown closes the client");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+            .await
+            .expect("a close before the waiter is remembered"),
         StreamError::EngineDead
     );
 }
