@@ -59,7 +59,7 @@ use crate::{
     },
     status::{RoomTable, TransferPoll},
     wire::{self, StatusMessage},
-    Copy, PeerConfig, StartError, Transport,
+    Copy, PeerConfig, StartError, Transport, WriteFailure,
 };
 
 /// A request still bootstrapping this long after registration is reported.
@@ -274,10 +274,22 @@ struct State {
     tracked: HashSet<u64>,
     // Queued and executing jobs that can still read source pages.
     pending_chunks: HashMap<u64, usize>,
-    /// A native write error does not establish a remote DMA fence. Such a
-    /// room must never acknowledge cancellation and release its destinations
-    /// unless the opt-in unsafe retirement timeout expires.
+    /// A native write that returned an error after it may have been issued
+    /// does not establish a remote DMA fence, keyed by when it was recorded.
+    /// Such a room never acknowledges cancellation and releases its
+    /// destinations, unless the opt-in unsafe retirement timeout expires. The
+    /// room still retires (the returned call no longer reads its source
+    /// pages) and may be forgotten, so a reused room id inherits the withheld
+    /// acknowledgment (conservative, never unsafe).
     uncertain: HashMap<u64, Instant>,
+    /// A worker unwound while running a write: a native call may not have
+    /// returned, so it may still read the room's source pages as well as land
+    /// in its destinations. A room here is not retired by the round's
+    /// agreement and never acknowledges cancellation, even past the unsafe
+    /// retirement timeout. Kept for the process lifetime; unlike `uncertain`,
+    /// it also never retires, stays tracked, and so its id is never
+    /// registered for a new request.
+    unwound: HashSet<u64>,
     /// Cancelled room ids, retained until their associated cache identities
     /// retire. An empty set has not received a manifest yet: no TTL proves
     /// that a delayed manifest can no longer arrive. Failures/timeouts also
@@ -324,10 +336,23 @@ struct State {
 }
 
 impl State {
+    /// No write of this room may still touch its pages: no queued or
+    /// executing write is left, and no native call that never returned may
+    /// still read them. The round's retirement agreement waits for this.
+    fn writes_retired(&self, room: u64) -> bool {
+        !self.pending_chunks.contains_key(&room) && !self.unwound.contains(&room)
+    }
+
+    /// Nothing withholds this room's cancellation acknowledgment: its writes
+    /// retired and no failed native write may still land in its destinations.
+    fn cancellation_ready(&self, room: u64) -> bool {
+        self.writes_retired(room) && !self.uncertain.contains_key(&room)
+    }
+
     /// Take cancellation replies only after all writers retired with no
     /// uncertain native write (unless the opt-in unsafe retirement timeout
-    /// expired with no chunks still pending). Failure notices alone never
-    /// release D pages.
+    /// expired for a room whose writes all retired; a room with an unwound
+    /// write never expires). Failure notices alone never release D pages.
     #[allow(clippy::type_complexity)]
     fn take_cancellation_replies(
         &mut self,
@@ -339,8 +364,7 @@ impl State {
                 .uncertain
                 .iter()
                 .filter(|(&room, since)| {
-                    !self.pending_chunks.contains_key(&room)
-                        && now.saturating_duration_since(**since) >= timeout
+                    self.writes_retired(room) && now.saturating_duration_since(**since) >= timeout
                 })
                 .map(|(&room, _)| room)
                 .collect();
@@ -361,9 +385,7 @@ impl State {
         let ready: Vec<_> = self
             .cancellation_replies
             .keys()
-            .filter(|(room, _)| {
-                !self.pending_chunks.contains_key(room) && !self.uncertain.contains_key(room)
-            })
+            .filter(|(room, _)| self.cancellation_ready(*room))
             .cloned()
             .collect();
         ready
@@ -511,6 +533,12 @@ enum FailureStage {
 }
 
 struct Shared {
+    /// Tests only: make the next native write unwind before it is submitted.
+    #[cfg(test)]
+    panic_write: AtomicBool,
+    /// Tests only: make the next transfer unwind before its write path.
+    #[cfg(test)]
+    panic_plan: AtomicBool,
     transport: Arc<Transport>,
     layout: PrefillLayout,
     state: Mutex<State>,
@@ -529,8 +557,28 @@ struct Shared {
 }
 
 impl Shared {
+    /// Tests only: unwind the next native write.
+    #[cfg(test)]
+    pub(crate) fn panic_next_write(&self) {
+        self.panic_write.store(true, Ordering::SeqCst);
+    }
+
+    /// Tests only: unwind the next transfer before it issues a write.
+    #[cfg(test)]
+    pub(crate) fn panic_next_plan(&self) {
+        self.panic_plan.store(true, Ordering::SeqCst);
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("the PD state lock is poisoned")
+    }
+
+    /// The state lock for code that runs after a worker unwound: the panic
+    /// may have poisoned it, and recovering the room must not panic again.
+    /// The operations it guards are plain per-call map updates. Ordinary
+    /// paths still fail explicitly on poison.
+    fn state_after_unwind(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn notify(&self, (endpoint, port): (String, u16), message: &StatusMessage) {
@@ -559,52 +607,123 @@ impl Shared {
     }
 
     fn end_room(&self, room: u64, reason: &str, failure: Option<FailureStage>) {
-        let routes: Vec<_> = {
+        let routes = {
             let mut state = self.state();
-            // Once per room: a room's later chunks fail here again.
-            let counted = state.rooms.get(room) == Some(TransferPoll::Failed)
-                || state.rooms.has_failure(room);
-            if let (Some(stage), false) = (failure, counted) {
-                if let Some(metrics) = &self.metrics {
-                    metrics.record_failure();
-                }
-                if matches!(stage, FailureStage::Handshake) {
-                    state.handshake_failures.insert(room);
-                }
-            }
-            // Timeout/failure must reject manifests arriving after this
-            // request is forgotten, just like an explicit cancellation.
-            state.cancel_room(room, None);
-            state.rooms.record_failure(room, reason);
-            state.rooms.update(room, TransferPoll::Failed);
-            state.touch(room);
-            let destinations = state.destinations.remove(&room).unwrap_or_default();
-            let announced = state.announced.remove(&room).unwrap_or_default();
-            state.pages_held.remove(&room);
-            let sessions: BTreeSet<&String> = destinations
-                .iter()
-                .filter(|destination| !destination.is_dummy())
-                .map(|destination| &destination.cache_id)
-                .chain(&announced)
-                .collect();
-            sessions
-                .into_iter()
-                .filter_map(|session| {
-                    let route = state.route_of(session);
-                    if route.is_none() {
-                        tracing::error!(
-                            room,
-                            session,
-                            "cannot notify Decode of a failed room: unregistered session"
-                        );
-                    }
-                    route
-                })
-                .collect()
+            self.record_room_end(&mut state, room, reason, failure)
         };
         for route in routes {
             self.notify_failed(route, room);
         }
+    }
+
+    /// Fail a room whose worker unwound while running a write. A native call
+    /// may not have returned, so its effect is unknown: the room is uncertain
+    /// whether or not it had already ended, and its cancellation stays
+    /// withheld. A fault inside the native library aborts the process instead
+    /// of unwinding here. Recovers a state lock the unwind may have poisoned;
+    /// the caller stops the worker in that case.
+    fn fail_room_after_write_unwind(&self, room: u64) {
+        const REASON: &str = "CachePD transfer worker unwound in the write path";
+        let routes = {
+            let mut state = self.state_after_unwind();
+            state.uncertain.insert(room, Instant::now());
+            state.unwound.insert(room);
+            if state.ended(room) {
+                Vec::new()
+            } else {
+                self.record_room_end(&mut state, room, REASON, Some(FailureStage::Transfer))
+            }
+        };
+        for route in routes {
+            self.notify_failed(route, room);
+        }
+    }
+
+    /// Fail a room whose worker unwound outside the write call. No call of
+    /// that panic is still in flight; a write error the task already reported
+    /// keeps the room `uncertain` and withholding, while otherwise the room
+    /// fails and retires like any failed transfer. Recovers a state lock the
+    /// unwind may have poisoned; the caller stops the worker in that case.
+    fn fail_room_after_panic(&self, room: u64) {
+        const REASON: &str = "CachePD transfer worker unwound outside the write path";
+        let routes = {
+            let mut state = self.state_after_unwind();
+            if state.ended(room) {
+                Vec::new()
+            } else {
+                self.record_room_end(&mut state, room, REASON, Some(FailureStage::Transfer))
+            }
+        };
+        for route in routes {
+            self.notify_failed(route, room);
+        }
+    }
+
+    /// Bookkeeping for a worker that unwound. The write call's own catch in
+    /// [`Shared::write_copies`] has already marked a call that may have been
+    /// issued; a panic anywhere else leaves a reported write error's
+    /// `uncertain` marker in place, and otherwise the room fails and retires
+    /// like any other transfer. Returns whether the state lock is poisoned,
+    /// in which case the caller stops the worker.
+    fn record_worker_unwind(&self, room: u64) -> bool {
+        let poisoned = self.state.is_poisoned();
+        let write_unwound = self.state_after_unwind().unwound.contains(&room);
+        if !write_unwound {
+            self.fail_room_after_panic(room);
+        }
+        poisoned
+    }
+
+    /// Fail the room and take its destinations out of the live map. The
+    /// caller sends the failure notices after releasing the lock; the
+    /// ordinary and the unwind entries both enter through this bookkeeping.
+    fn record_room_end(
+        &self,
+        state: &mut State,
+        room: u64,
+        reason: &str,
+        failure: Option<FailureStage>,
+    ) -> Vec<(String, u16)> {
+        // Once per room: a room's later chunks fail here again.
+        let counted =
+            state.rooms.get(room) == Some(TransferPoll::Failed) || state.rooms.has_failure(room);
+        if let (Some(stage), false) = (failure, counted) {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_failure();
+            }
+            if matches!(stage, FailureStage::Handshake) {
+                state.handshake_failures.insert(room);
+            }
+        }
+        // Timeout/failure must reject manifests arriving after this
+        // request is forgotten, just like an explicit cancellation.
+        state.cancel_room(room, None);
+        state.rooms.record_failure(room, reason);
+        state.rooms.update(room, TransferPoll::Failed);
+        state.touch(room);
+        let destinations = state.destinations.remove(&room).unwrap_or_default();
+        let announced = state.announced.remove(&room).unwrap_or_default();
+        state.pages_held.remove(&room);
+        let sessions: BTreeSet<&String> = destinations
+            .iter()
+            .filter(|destination| !destination.is_dummy())
+            .map(|destination| &destination.cache_id)
+            .chain(&announced)
+            .collect();
+        sessions
+            .into_iter()
+            .filter_map(|session| {
+                let route = state.route_of(session);
+                if route.is_none() {
+                    tracing::error!(
+                        room,
+                        session,
+                        "cannot notify Decode of a failed room: unregistered session"
+                    );
+                }
+                route
+            })
+            .collect()
     }
 
     fn handle(&self, frames: &[Bytes]) {
@@ -1118,7 +1237,12 @@ impl Shared {
         }
     }
 
-    fn mark_session_failed(&self, cache_id: &str) {
+    /// The unwind entry: see [`Shared::state_after_unwind`].
+    fn mark_session_failed_after_unwind(&self, cache_id: &str) {
+        self.record_session_failure(&mut self.state_after_unwind(), cache_id);
+    }
+
+    fn record_session_failure(&self, state: &mut State, cache_id: &str) {
         if self.failed_session_ttl.is_zero() {
             return;
         }
@@ -1127,13 +1251,17 @@ impl Shared {
             ttl = ?self.failed_session_ttl,
             "Decode session marked failed"
         );
-        self.state()
+        state
             .failed_sessions
             .insert(cache_id.to_owned(), Instant::now());
     }
 
     /// Run one chunk of transfer work.
     fn transfer(&self, chunk: &Chunk) -> Result<(), String> {
+        #[cfg(test)]
+        if self.panic_plan.swap(false, Ordering::SeqCst) {
+            panic!("test: the transfer unwound before its write");
+        }
         match chunk {
             Chunk::Full {
                 room,
@@ -1208,6 +1336,28 @@ impl Shared {
             .collect()
     }
 
+    /// Record that a native write may have landed before any bookkeeping that
+    /// can unwind on a poisoned lock: the room must keep withholding its
+    /// cancellation and its Decode session is suspect, however the task then
+    /// fails.
+    fn mark_write_may_have_landed(&self, room: u64, cache_id: &str) {
+        self.state_after_unwind()
+            .uncertain
+            .insert(room, Instant::now());
+        self.mark_session_failed_after_unwind(cache_id);
+    }
+
+    /// The error a failed write leaves on its room. A call that may have
+    /// landed was recorded by [`Self::mark_write_may_have_landed`]; one that
+    /// never reached the transport (engine creation or registration) says
+    /// nothing about the Decode session, so other rooms on it keep working.
+    fn transfer_failure(&self, registration: &Registration, failure: WriteFailure) -> String {
+        format!(
+            "Mooncake transfer failed for {}:{}: {failure}",
+            registration.endpoint, registration.port
+        )
+    }
+
     fn write_copies(
         &self,
         room: u64,
@@ -1235,16 +1385,40 @@ impl Shared {
             return Err("CachePD transfer room was cancelled or ended".to_owned());
         }
         let started = Instant::now();
-        if let Err(error) =
-            self.transport
-                .write_cache(&registration.session_id, &registration.cache_id, copies)
+        let engine = self
+            .transport
+            .cache_engine(&registration.session_id, &registration.cache_id)
+            .map_err(|failure| self.transfer_failure(registration, failure))?;
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.panic_write.swap(false, Ordering::SeqCst) {
+                panic!("test: the native write unwound");
+            }
+            Transport::write_on_engine(&engine, &registration.session_id, copies)
+        }));
+        let written = match written {
+            Ok(written) => written,
+            Err(payload) => {
+                // The write path unwound after a native call was issued: the
+                // write may have landed, so the room withholds its
+                // acknowledgment and its session is suspect. Both entries
+                // recover a lock the unwind may have poisoned.
+                self.mark_session_failed_after_unwind(&registration.cache_id);
+                self.fail_room_after_write_unwind(room);
+                std::panic::resume_unwind(payload);
+            }
+        };
+        // A failed call may have landed: record that before any bookkeeping
+        // that can unwind (the worker's catch-all would otherwise classify a
+        // later panic as write-free).
+        if written
+            .as_ref()
+            .is_err_and(|failure| failure.may_have_landed())
         {
-            self.state().uncertain.insert(room, Instant::now());
-            self.mark_session_failed(&registration.cache_id);
-            return Err(format!(
-                "Mooncake transfer failed for {}:{}: {error}",
-                registration.endpoint, registration.port
-            ));
+            self.mark_write_may_have_landed(room, &registration.cache_id);
+        }
+        if let Err(failure) = written {
+            return Err(self.transfer_failure(registration, failure));
         }
         if let Some(metrics) = &self.metrics {
             metrics.observe_latency(started.elapsed().as_secs_f64());
@@ -1458,13 +1632,44 @@ impl Shared {
             let room = chunk.room();
             if !self.state().ended(room) {
                 tracing::debug!(room, "PD transfer worker received chunk");
-                if let Err(reason) = self.transfer(chunk) {
-                    if !self.state().ended(room) {
-                        tracing::error!(room, reason, "CachePD transfer failed");
-                        self.abort_room(room, &format!("CachePD transfer failed: {reason}"));
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.transfer(chunk)));
+                match outcome {
+                    Ok(Ok(())) => {
+                        tracing::debug!(room, "PD transfer worker finished chunk");
                     }
-                } else {
-                    tracing::debug!(room, "PD transfer worker finished chunk");
+                    Ok(Err(reason)) => {
+                        // A write that may have landed leaves the room's
+                        // cancellation withheld (until this rank restarts, or
+                        // the opt-in unsafe retirement timeout expires).
+                        let write_uncertain = self.state().uncertain.contains_key(&room);
+                        if !self.state().ended(room) {
+                            tracing::error!(
+                                room,
+                                write_uncertain,
+                                reason,
+                                "CachePD transfer failed"
+                            );
+                            self.abort_room(room, &format!("CachePD transfer failed: {reason}"));
+                        }
+                    }
+                    Err(_) => {
+                        // A panic inside the native library aborts the
+                        // process and cannot reach here; a Rust panic can.
+                        let poisoned = self.record_worker_unwind(room);
+                        tracing::error!(room, poisoned, "CachePD transfer worker unwound");
+                        if poisoned {
+                            // A poisoned state lock cannot be recovered: this
+                            // worker stops here, and every ordinary path
+                            // (other workers, enqueue) fails explicitly when
+                            // it next touches the lock.
+                            tracing::error!(
+                                room,
+                                "the PD state lock is poisoned; stopping this transfer worker"
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1964,6 +2169,10 @@ impl PrefillPeer {
             .map(Layerwise::interval_fields)
             .unwrap_or_default();
         let shared = Arc::new(Shared {
+            #[cfg(test)]
+            panic_write: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_plan: AtomicBool::new(false),
             transport,
             layout: config.layout,
             state: Mutex::new(State::default()),
@@ -2280,7 +2489,7 @@ impl TransferPeer for PrefillPeer {
             let mut fields: Vec<i64> = self
                 .order
                 .iter()
-                .map(|rid| i64::from(!state.pending_chunks.contains_key(&self.senders[rid].room)))
+                .map(|rid| i64::from(state.writes_retired(self.senders[rid].room)))
                 .collect();
             // A follower can be the only rank to see a handshake rejection.
             // The agreed status determines which rooms carry a cause on the

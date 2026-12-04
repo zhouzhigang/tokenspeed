@@ -35,6 +35,11 @@ fn layout(base: Option<u64>) -> String {
 }
 
 fn shared(native: &NativeLibrary) -> Shared {
+    shared_with_regions(native, vec![])
+}
+
+/// A Prefill peer whose transport has registered `regions`.
+fn shared_with_regions(native: &NativeLibrary, regions: Vec<(usize, usize)>) -> Shared {
     let (incoming, _received) = mpsc::channel();
     let transport = Transport::start(
         &PeerConfig {
@@ -42,7 +47,7 @@ fn shared(native: &NativeLibrary) -> Shared {
             local_ip: "127.0.0.1".to_owned(),
             protocol: "rdma".to_owned(),
             ib_device: String::new(),
-            regions: vec![],
+            regions,
             engine_rank: 0,
             metrics: None,
         },
@@ -50,6 +55,8 @@ fn shared(native: &NativeLibrary) -> Shared {
     )
     .unwrap();
     Shared {
+        panic_write: AtomicBool::new(false),
+        panic_plan: AtomicBool::new(false),
         transport,
         layout: PrefillLayout {
             local: Contract::from_wire(layout(Some(0x1000)).as_bytes()).unwrap(),
@@ -785,4 +792,420 @@ fn an_identical_registration_is_acknowledged_while_its_cache_is_written() {
     native.release_writes();
     writer.join().unwrap().unwrap();
     assert_eq!(*destination, *source);
+}
+
+fn cancellation_ack(replies: &mpsc::Receiver<Vec<Bytes>>) -> Option<(u64, String, i64)> {
+    loop {
+        let frames = replies.recv_timeout(Duration::from_secs(5)).ok()?;
+        if let Ok(ack) = wire::cancellation_ack(&frames) {
+            return Some(ack);
+        }
+    }
+}
+
+/// A Prefill peer with one installed cache whose next write must replace its
+/// sender engine: the cache sender already served a different cache identity
+/// on the same session.
+struct ReplacingWrite {
+    peer: Arc<Shared>,
+    receiver: ts_mooncake::Engine,
+    installed: Registration,
+    source: Arc<Vec<u8>>,
+    other: Arc<Vec<u8>>,
+    destination: Arc<Vec<u8>>,
+}
+
+fn replacing_engine_setup(native: &NativeLibrary) -> ReplacingWrite {
+    let source = Arc::new(vec![41u8; 32]);
+    let other = Arc::new(vec![7u8; 32]);
+    let destination = Arc::new(vec![0u8; 32]);
+    let peer = Arc::new(shared_with_regions(
+        native,
+        vec![
+            (source.as_ptr() as usize, source.len()),
+            (other.as_ptr() as usize, other.len()),
+        ],
+    ));
+    let receiver =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+            .unwrap();
+    receiver
+        .register(destination.as_ptr() as usize, destination.len())
+        .unwrap();
+    let session = receiver.session_id();
+    let (decode, replies) = decode_socket();
+    let frames = registration("cache-a", session, decode.port());
+    peer.handle_registration(&frames);
+    replies.recv_timeout(Duration::from_secs(5)).unwrap();
+    preallocate(&peer, "cache-a", 1).unwrap();
+    let installed = peer.plan_registration(&frames).unwrap();
+    peer.transport
+        .cache_sender
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .sessions
+        .insert(session.to_owned(), "cache-old".to_owned());
+    ReplacingWrite {
+        peer,
+        receiver,
+        installed,
+        source,
+        other,
+        destination,
+    }
+}
+
+#[test]
+fn a_write_that_never_reached_the_transport_never_withholds_the_acknowledgment() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (decode, replies) = decode_socket();
+    let session = "127.0.0.1:41001";
+    register(&peer, "cache-a", session, decode.port());
+    assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
+    let old = peer
+        .plan_registration(&registration("cache-a", session, decode.port()))
+        .unwrap();
+    peer.write_copies(1, &old, &[]).unwrap();
+    // A new cache incarnation under the same session addresses a fresh
+    // engine, which cannot start.
+    peer.state().clear(1);
+    register(&peer, "cache-b", session, decode.port());
+    assert_eq!(preallocate(&peer, "cache-b", 2), Ok(()));
+    let fresh = peer
+        .plan_registration(&registration("cache-b", session, decode.port()))
+        .unwrap();
+    native.fail_creates();
+    let refused = peer.write_copies(2, &fresh, &[]).unwrap_err();
+    assert!(refused.contains("Mooncake transfer failed"), "{refused}");
+    // The failed call never reached the fabric, so the room owes the Decode
+    // rank no fence: its cancellation is acknowledged instead of pinning the
+    // pages until this rank restarts.
+    peer.handle_cancellation(&wire::cancellation_frames(2, "cache-b"));
+    let ack = cancellation_ack(&replies).expect("a cancellation acknowledgment");
+    assert_eq!(ack, (2, "cache-b".to_owned(), 0));
+}
+
+#[test]
+fn a_write_that_returned_an_error_still_withholds_the_acknowledgment() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (decode, replies) = decode_socket();
+    let session = "127.0.0.1:41001";
+    register(&peer, "cache-a", session, decode.port());
+    assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
+    let planned = peer
+        .plan_registration(&registration("cache-a", session, decode.port()))
+        .unwrap();
+    // No engine answers that session, so the native call returns an error;
+    // whether it was submitted first is unknowable, so the room stays fenced
+    // until this rank restarts.
+    let refused = peer
+        .write_copies(
+            1,
+            &planned,
+            &[Copy::Spans {
+                sources: vec![0x1000],
+                destinations: vec![0x2000],
+                lengths: vec![16],
+            }],
+        )
+        .unwrap_err();
+    assert!(refused.contains("Mooncake transfer failed"), "{refused}");
+    peer.handle_cancellation(&wire::cancellation_frames(1, "cache-a"));
+    // Registration replies may arrive; no cancellation acknowledgment may.
+    while let Ok(frames) = replies.recv_timeout(Duration::from_millis(300)) {
+        assert!(
+            wire::cancellation_ack(&frames).is_err(),
+            "a room whose write may have landed must not acknowledge"
+        );
+    }
+}
+
+#[test]
+fn a_write_that_cannot_start_does_not_fail_the_decodes_session() {
+    let native = NativeLibrary::new();
+    let ReplacingWrite {
+        peer,
+        receiver: _receiver,
+        installed,
+        source,
+        other: _other,
+        destination,
+    } = replacing_engine_setup(&native);
+    let cache = installed.cache_id.clone();
+    // The fresh engine cannot register, so the call never reached the remote.
+    native.fail_registers();
+    assert!(peer
+        .write_copies(
+            1,
+            &installed,
+            &[Copy::Spans {
+                sources: vec![source.as_ptr() as u64],
+                destinations: vec![destination.as_ptr() as u64],
+                lengths: vec![32],
+            }],
+        )
+        .is_err());
+    // A local engine failure says nothing about the Decode cache's session.
+    assert!(!peer.state().failed_sessions.contains_key(&cache));
+}
+
+#[test]
+fn a_write_that_unwinds_withholds_its_room_and_fails_the_session() {
+    let native = NativeLibrary::new();
+    let ReplacingWrite {
+        peer,
+        receiver: _receiver,
+        installed,
+        source,
+        other: _other,
+        destination,
+    } = replacing_engine_setup(&native);
+    let cache = installed.cache_id.clone();
+    peer.panic_next_write();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        peer.write_copies(
+            1,
+            &installed,
+            &[Copy::Spans {
+                sources: vec![source.as_ptr() as u64],
+                destinations: vec![destination.as_ptr() as u64],
+                lengths: vec![32],
+            }],
+        )
+    }));
+    // The write path unwound after a native call was issued, so the write may
+    // have landed: the room's cancellation stays withheld and its session is
+    // suspect.
+    assert!(unwound.is_err());
+    let state = peer.state();
+    assert!(state.uncertain.contains_key(&1));
+    assert!(state.unwound.contains(&1));
+    assert!(state.failed_sessions.contains_key(&cache));
+}
+
+#[test]
+fn a_poisoned_state_lock_still_fails_the_unwound_room() {
+    let native = NativeLibrary::new();
+    let ReplacingWrite {
+        peer,
+        receiver: _receiver,
+        installed: _installed,
+        source: _source,
+        other: _other,
+        destination: _destination,
+    } = replacing_engine_setup(&native);
+    peer.state_after_unwind()
+        .rooms
+        .update(1, TransferPoll::Bootstrapped);
+    // A panic while the state lock is held poisons it.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = peer.state.lock().expect("fresh state lock");
+        panic!("test: a panic under the state lock");
+    }));
+    assert!(unwound.is_err());
+    assert!(peer.state.is_poisoned());
+    // Recovery must not panic again: the room still fails and withholds its
+    // acknowledgment.
+    peer.fail_room_after_write_unwind(1);
+    let state = peer.state_after_unwind();
+    assert!(state.uncertain.contains_key(&1));
+    assert!(state.unwound.contains(&1));
+    assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+}
+
+#[test]
+fn an_unwind_outside_the_write_path_fails_its_room_without_withholding_it() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    {
+        let mut state = peer.state();
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Bootstrapping);
+    }
+    assert!(!peer.record_worker_unwind(1));
+    let state = peer.state();
+    assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+    assert!(!state.uncertain.contains_key(&1));
+    assert!(!state.unwound.contains(&1));
+    assert!(state.writes_retired(1));
+    assert!(state.cancellation_ready(1));
+}
+
+#[test]
+fn a_worker_unwound_before_its_write_fails_its_room() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) = deferred_allocation_peer(&native, Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Bootstrapping);
+    }
+    peer.shared.panic_next_plan();
+    let (queue, chunks) = mpsc::channel();
+    queue
+        .send(QueuedChunk {
+            chunk: Chunk::Full {
+                room: 1,
+                source: None,
+                bootstrap_token: -1,
+                spec_candidate_ids: None,
+            },
+            _retirement: PendingChunk {
+                shared: peer.shared.clone(),
+                room: 1,
+            },
+        })
+        .unwrap();
+    drop(queue);
+    peer.shared.run_worker(&chunks);
+    let state = peer.shared.state();
+    assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+    assert!(!state.uncertain.contains_key(&1));
+    assert!(!state.unwound.contains(&1));
+    assert!(state.cancellation_ready(1));
+}
+
+#[test]
+fn a_write_path_unwind_is_left_to_the_write_catch() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    {
+        let mut state = peer.state();
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Bootstrapping);
+        state.uncertain.insert(1, Instant::now());
+        state.unwound.insert(1);
+    }
+    assert!(!peer.record_worker_unwind(1));
+    let state = peer.state();
+    assert_eq!(state.rooms.get(1), Some(TransferPoll::Bootstrapping));
+    assert!(state.uncertain.contains_key(&1));
+    assert!(!state.cancellation_ready(1));
+}
+
+#[test]
+fn an_unwind_outside_the_write_path_fails_its_room_under_a_poisoned_lock() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    {
+        let mut state = peer.state();
+        state.tracked.insert(2);
+        state.rooms.update(2, TransferPoll::Bootstrapping);
+    }
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = peer.state.lock().expect("fresh state lock");
+        panic!("test: a panic under the state lock");
+    }));
+    assert!(poisoned.is_err());
+    assert!(peer.record_worker_unwind(2));
+    let state = peer.state_after_unwind();
+    assert_eq!(state.rooms.get(2), Some(TransferPoll::Failed));
+    assert!(!state.uncertain.contains_key(&2));
+}
+
+#[test]
+fn a_write_that_may_have_landed_is_recorded_before_a_poisoned_lock_panics() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    {
+        let mut state = peer.state();
+        state.tracked.insert(3);
+        state.rooms.update(3, TransferPoll::Bootstrapping);
+    }
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = peer.state.lock().expect("fresh state lock");
+        panic!("test: a panic under the state lock");
+    }));
+    assert!(poisoned.is_err());
+    peer.mark_write_may_have_landed(3, "cache");
+    let state = peer.state_after_unwind();
+    assert!(state.uncertain.contains_key(&3));
+    assert!(!state.cancellation_ready(3));
+}
+
+#[test]
+fn an_unwound_room_stays_tracked_and_never_stops() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        deferred_allocation_peer(&native, Duration::from_secs(60));
+    let bootstrap = room(7);
+    peer.register("r", &bootstrap).unwrap();
+    {
+        let mut state = peer.shared.state();
+        state.uncertain.insert(7, Instant::now());
+        state.unwound.insert(7);
+        state.rooms.record_failure(7, "the worker unwound");
+        state.rooms.update(7, TransferPoll::Failed);
+    }
+    let events = peer.poll(&mut mesh, &group).unwrap();
+    assert!(
+        events.contains(&PdEvent::Failed("r".to_owned())),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PdEvent::Stopped(_))),
+        "an unwound room must never retire its pages: {events:?}"
+    );
+    // The room is still active, so its id cannot be registered again.
+    let error = peer.register("again", &bootstrap).unwrap_err().to_string();
+    assert!(error.contains("already active"), "{error}");
+}
+
+/// Run one write of `installed` on its own thread, so a test can hold it
+/// inside the native library.
+fn spawn_write(
+    peer: &Arc<Shared>,
+    installed: Registration,
+    source: Arc<Vec<u8>>,
+    destination: Arc<Vec<u8>>,
+) -> thread::JoinHandle<Result<(), String>> {
+    let peer = peer.clone();
+    thread::spawn(move || {
+        peer.write_copies(
+            1,
+            &installed,
+            &[Copy::Spans {
+                sources: vec![source.as_ptr() as u64],
+                destinations: vec![destination.as_ptr() as u64],
+                lengths: vec![32],
+            }],
+        )
+    })
+}
+
+#[test]
+fn a_failed_send_marks_its_room_before_the_engine_release() {
+    let native = NativeLibrary::new();
+    let ReplacingWrite {
+        peer,
+        receiver: _receiver,
+        installed,
+        source,
+        other: _other,
+        destination,
+    } = replacing_engine_setup(&native);
+    let session = installed.session_id.clone();
+    let cache = installed.cache_id.clone();
+    native.block_writes();
+    native.fail_writes_to(&session);
+    let _destroys = native.block_destroys();
+    let writer = spawn_write(&peer, installed, source, destination);
+    assert!(native.wait_write_entered(Duration::from_secs(5)));
+    // The write holds the replaced engine; addressing the session under a
+    // third cache makes its release destroy that engine.
+    peer.transport.cache_engine(&session, "cache-b").unwrap();
+    native.release_writes();
+    assert!(native.wait_destroy_entered(Duration::from_secs(5)));
+    // The failure was recorded before the blocked release.
+    {
+        let state = peer.state();
+        assert!(state.uncertain.contains_key(&1));
+        assert!(state.failed_sessions.contains_key(&cache));
+    }
+    native.release_destroys();
+    assert!(writer.join().unwrap().is_err());
 }

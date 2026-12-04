@@ -166,6 +166,36 @@ pub struct PeerConfig {
     pub metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
 }
 
+/// Why a cache write failed, as far as the room's pages are concerned.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriteFailure {
+    /// The call failed before it submitted anything: creating or registering
+    /// the engine that would carry it, or argument validation before this
+    /// batch's first native call. No remote write can reach the pages, so the
+    /// room's cancellation needs no fence.
+    #[error(transparent)]
+    NotSubmitted(ts_mooncake::Error),
+    /// A native copy may have been issued and its outcome is unknown,
+    /// including a partial batch. Only a write fence retires such a room.
+    #[error(transparent)]
+    Uncertain(ts_mooncake::Error),
+}
+
+impl WriteFailure {
+    /// Whether the state must withhold the room's cancellation until the rank
+    /// restarts (`crate::prefill::State::uncertain`).
+    pub(crate) fn may_have_landed(&self) -> bool {
+        matches!(self, Self::Uncertain(_))
+    }
+
+    /// The native error, whatever its classification.
+    pub(crate) fn into_error(self) -> ts_mooncake::Error {
+        match self {
+            Self::NotSubmitted(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 /// The engine and sockets both roles share.
 struct Transport {
     library: Arc<ts_mooncake::Library>,
@@ -411,69 +441,96 @@ impl Transport {
     /// Run one transfer's copies to `session`.
     fn write(&self, session: &str, copies: &[Copy]) -> Result<(), ts_mooncake::Error> {
         let engine = self.engine();
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies).map_err(WriteFailure::into_error)
     }
 
-    /// Address one cache incarnation without retaining the native keys of
-    /// an earlier cache that used the same endpoint. Mooncake's current C
-    /// ABI has no segment invalidation call, so replace only the sender.
-    fn write_cache(
-        &self,
-        session: &str,
-        cache_id: &str,
-        copies: &[Copy],
-    ) -> Result<(), ts_mooncake::Error> {
-        let engine = {
-            let mut sender = self
-                .cache_sender
-                .lock()
-                .expect("the cache sender lock is poisoned");
-            if sender
-                .sessions
-                .get(session)
-                .is_some_and(|previous| previous != cache_id)
-            {
-                let engine = Engine::start(
-                    self.library.clone(),
-                    &self.local_ip,
-                    &self.protocol,
-                    &self.ib_device,
-                )?;
-                for &(addr, length) in &self.regions {
-                    engine.register(addr, length)?;
-                }
-                sender.engine = Arc::new(engine);
-                sender.sessions.clear();
+    /// The engine that addresses `session`'s `cache_id` without retaining the
+    /// native keys of an earlier cache that used the same endpoint. Mooncake's
+    /// current C ABI has no segment invalidation call, so replace only the
+    /// sender.
+    ///
+    /// Only creating or registering the fresh engine maps to
+    /// [`WriteFailure::NotSubmitted`]: no copy is issued before it.
+    fn cache_engine(&self, session: &str, cache_id: &str) -> Result<Arc<Engine>, WriteFailure> {
+        let mut sender = self
+            .cache_sender
+            .lock()
+            .expect("the cache sender lock is poisoned");
+        if sender
+            .sessions
+            .get(session)
+            .is_some_and(|previous| previous != cache_id)
+        {
+            let engine = Engine::start(
+                self.library.clone(),
+                &self.local_ip,
+                &self.protocol,
+                &self.ib_device,
+            )
+            .map_err(WriteFailure::NotSubmitted)?;
+            for &(addr, length) in &self.regions {
+                engine
+                    .register(addr, length)
+                    .map_err(WriteFailure::NotSubmitted)?;
             }
-            sender
-                .sessions
-                .insert(session.to_owned(), cache_id.to_owned());
-            sender.engine.clone()
-        };
-        Self::write_on_engine(&engine, session, copies)
+            sender.engine = Arc::new(engine);
+            sender.sessions.clear();
+        }
+        sender
+            .sessions
+            .insert(session.to_owned(), cache_id.to_owned());
+        Ok(sender.engine.clone())
     }
 
-    fn write_on_engine(
+    /// Run one transfer's copies to `session`. A call that fails after it
+    /// reached its native entry point may have been submitted partway; one
+    /// that fails argument validation before it, with no earlier call issued
+    /// in this batch, submitted nothing.
+    pub(crate) fn write_on_engine(
         engine: &Engine,
         session: &str,
         copies: &[Copy],
-    ) -> Result<(), ts_mooncake::Error> {
+    ) -> Result<(), WriteFailure> {
+        fn classify(error: ts_mooncake::Error, issued: bool) -> WriteFailure {
+            if !issued && error.is_before_submission() {
+                WriteFailure::NotSubmitted(error)
+            } else {
+                WriteFailure::Uncertain(error)
+            }
+        }
+        let mut issued = false;
         for copy in copies {
             match copy {
-                Copy::Pages(grid) => engine.write_pages(session, grid, DESCRIPTOR_BATCH)?,
+                Copy::Pages(grid) => {
+                    engine
+                        .write_pages(session, grid, DESCRIPTOR_BATCH)
+                        .map_err(|error| classify(error, issued))?;
+                    issued = true;
+                }
                 Copy::Spans {
                     sources,
                     destinations,
                     lengths,
                 } => {
+                    // Validate before slicing: the wrapper rejects mismatched
+                    // columns, and slicing first would panic instead.
+                    if sources.len() != destinations.len() || sources.len() != lengths.len() {
+                        return Err(classify(
+                            ts_mooncake::Error::Shape("sources, destinations and lengths"),
+                            issued,
+                        ));
+                    }
                     for start in (0..sources.len()).step_by(DESCRIPTOR_BATCH) {
                         let end = (start + DESCRIPTOR_BATCH).min(sources.len());
-                        engine.write(
-                            session,
-                            &sources[start..end],
-                            &destinations[start..end],
-                            &lengths[start..end],
-                        )?;
+                        engine
+                            .write(
+                                session,
+                                &sources[start..end],
+                                &destinations[start..end],
+                                &lengths[start..end],
+                            )
+                            .map_err(|error| classify(error, issued))?;
+                        issued = true;
                     }
                 }
             }

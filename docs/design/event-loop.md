@@ -1461,6 +1461,17 @@ synchronous transport call before retiring. Client cancellation keeps the
 request's source ownership until that retirement event. The retirement agreement
 is needed only in rounds with a terminal status.
 
+A worker that unwinds while running a write may have left a native call that
+never returned: its result is unknown, so the room neither retires nor
+acknowledges cancellation (`unwound`, kept for the life of the process, and not
+overridden by the opt-in unsafe retirement timeout below). A Rust panic outside
+the write call leaves any write error the task already reported in place (an
+`uncertain` room still withholds its cancellation acknowledgment); otherwise no
+native call is still in flight, so the room fails like any failed transfer and
+its source pages retire. (A fault inside the native library aborts the
+process.) A room whose unwound write may still be in flight stays tracked for
+the process lifetime, so its id is never registered for a new request.
+
 **PD output completion.** A prefill's computed finish is not its client's
 final output: the output waits for the transfer's result. A transfer failure
 must publish an abort even after computation finished, unless the client
@@ -1523,10 +1534,16 @@ attempt epoch to reject it. Bounded retention needs such a protocol guarantee
 (or a fail-closed admission policy), rather than assuming that a multiple of
 the bootstrap timeout rules out late messages.
 
-A native write error does not prove that its remote DMA stopped. The prefill
-peer marks that room uncertain and withholds cancellation acknowledgments even
-after its queued and executing calls return. Failure notices may still reach
-the receiver, but cannot release its pages. An uncertain room or an unreachable
+A native write error does not prove that its remote DMA stopped. A call that may
+have been issued — a native write that returned an error, including a partial
+batch — marks its room uncertain, and the prefill peer withholds that room's
+cancellation acknowledgments even after its queued and executing calls return.
+Failure notices may still reach the receiver, but cannot release its pages. A
+call that failed before it submitted anything — creating or registering the
+engine that would carry it, or validating arguments before the batch's first
+native call (`WriteFailure::NotSubmitted`) — proves no remote write can reach
+the pages: the room is not uncertain, so this failure does not withhold its
+cancellation. An uncertain room or an unreachable
 writer can therefore keep the receiver's drain pending indefinitely; stalled
 drains are logged periodically. A parked request also keeps operations that
 require a drained engine, such as cache flush, weight replacement and sleep
@@ -1534,7 +1551,11 @@ with memory release, from completing. Recovery requires verified retirement
 of the writers or transport invalidation that makes further access to these
 registrations impossible; local forwards must also have completed before
 pages are released. A timeout can trigger diagnostics or recovery but cannot
-authorize page reuse.
+authorize page reuse. The one exception is the opt-in
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS`, off by default: it makes the
+Prefill rank acknowledge an uncertain room whose writes all returned after that
+many seconds, without a fence. It never applies to a write whose worker
+unwound.
 
 **PD receive revocation.** A failed receive whose cancellation some target
 has still not acknowledged `waiting_timeout` after it failed, while its
@@ -1564,7 +1585,12 @@ ranks, and a failed receive never publishes its manifest later. The replaced
 engine stays alive for the peer's lifetime without the cache registered, so
 its session (host and RPC port) cannot be reused by a later engine that a
 revoked writer resolving its old session would reach. Only the `rdma`
-transport revokes; with others such receives stay pinned. Each outcome is
+transport revokes: `ascend_direct` deregistration is not known to fence a
+remote writer, so such receives stay pinned and the fresh engine buys nothing.
+A Decode admission that reaches the remote prefill before its route attached
+has nowhere to send its manifest; it fails its room
+(`event=ts_decode_admission_without_route`), and the scheduler ends the
+request instead of waiting for KV no Prefill rank can send. Each outcome is
 logged as an event: `ts_decode_revocation_fenced`,
 `ts_decode_revocation_unfenced` (with the pinned rooms), or
 `ts_decode_revocation_not_started`; a release refused for an unfenced cache

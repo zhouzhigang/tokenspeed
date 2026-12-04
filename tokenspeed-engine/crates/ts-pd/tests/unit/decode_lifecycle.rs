@@ -598,6 +598,7 @@ fn announcements_after_a_revocation_name_the_cache_their_room_registered() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     drop(revocation);
@@ -641,6 +642,7 @@ fn revocation_outcomes_are_logged_as_events() {
             shared: peer.shared.clone(),
             retry_at: Instant::now(),
             ended: false,
+            replaced_cache_id: None,
         };
         peer.shared.revoke(&mut revocation);
     };
@@ -692,6 +694,7 @@ fn a_revocation_marks_its_rooms_as_it_ends() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     {
@@ -730,6 +733,7 @@ fn a_registration_interrupted_by_a_revocation_connects_under_the_fresh_cache() {
         shared: peer.shared.clone(),
         retry_at: Instant::now(),
         ended: false,
+        replaced_cache_id: None,
     };
     peer.shared.revoke(&mut revocation);
     drop(revocation);
@@ -978,4 +982,103 @@ fn one_rank_retirement_timeout_stops_the_whole_replica_without_a_false_stopped_e
             worker.join().unwrap();
         }
     });
+}
+
+#[test]
+fn an_admission_without_a_route_fails_its_room() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.tracked.insert(7);
+        state.rooms_by_rid.insert("r".to_owned(), 7);
+        state.rooms.update(7, TransferPoll::Bootstrapping);
+    }
+    outbox.receive("r", 7, 3, b"manifest");
+    let state = peer.shared.state();
+    // No Prefill rank can reach the pages of a room with no route: recording
+    // its admission would leave a room no writer serves.
+    assert_eq!(state.rooms.get(7), Some(TransferPoll::Failed));
+    assert!(!state.admissions.contains_key(&7));
+    assert_eq!(
+        state.rooms.failure(7),
+        Some("the request reached its remote prefill before its route attached")
+    );
+}
+
+#[test]
+fn an_admission_after_its_cache_was_replaced_fails_its_room() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    {
+        let mut state = peer.shared.state();
+        state.cache_id = "current".to_owned();
+        state.tracked.insert(7);
+        state.rooms_by_rid.insert("r".to_owned(), 7);
+        state.rooms.update(7, TransferPoll::Bootstrapping);
+        state.attached_caches.insert(7, "replaced".to_owned());
+        state.targets.insert(
+            7,
+            Arc::new(vec![Target {
+                rank: 0,
+                host: "127.0.0.1".to_owned(),
+                port: 41000,
+                is_dummy: true,
+            }]),
+        );
+    }
+    outbox.receive("r", 7, 3, b"manifest");
+    let state = peer.shared.state();
+    assert_eq!(state.rooms.get(7), Some(TransferPoll::Failed));
+    assert!(!state.admissions.contains_key(&7));
+    assert_eq!(
+        state.rooms.failure(7),
+        Some("the request's route attached under a replaced transfer engine")
+    );
+}
+
+#[test]
+fn a_restore_is_refused_while_recovery_owns_the_cache() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    peer.shared.state().revoking = true;
+    assert!(outbox.restore_registration().is_err());
+    {
+        let mut state = peer.shared.state();
+        state.revoking = false;
+        state.tracked.insert(7);
+    }
+    let error = outbox.restore_registration().unwrap_err();
+    assert!(error.contains("KV receives are in flight"), "{error}");
+    peer.shared.state().tracked.clear();
+    outbox.restore_registration().unwrap();
+}
+
+#[test]
+fn a_revocation_that_unwinds_after_installing_keeps_the_cache_unreleasable() {
+    let native = NativeLibrary::new();
+    let (peer, _outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    // The attempt replaced the engine, then unwound before proving the
+    // replaced one deregistered: its keys may still reach the cache.
+    drop(Revocation {
+        shared: peer.shared.clone(),
+        retry_at: Instant::now(),
+        ended: false,
+        replaced_cache_id: Some("replaced".to_owned()),
+    });
+    assert!(peer.shared.state().revocation_unfenced);
+    // An attempt that never replaced anything fenced nothing and left nothing
+    // registered.
+    peer.shared.state().revocation_unfenced = false;
+    drop(Revocation {
+        shared: peer.shared.clone(),
+        retry_at: Instant::now(),
+        ended: false,
+        replaced_cache_id: None,
+    });
+    assert!(!peer.shared.state().revocation_unfenced);
 }

@@ -446,6 +446,11 @@ struct Revocation {
     retry_at: Instant,
     /// Whether [`Revocation::end`] ran.
     ended: bool,
+    /// The cache identity whose engine this attempt replaced, once
+    /// [`Transport::install_engine`] ran. An attempt that unwinds after this
+    /// left the replaced engine possibly registered without a deregistration
+    /// proving it can no longer write.
+    replaced_cache_id: Option<String>,
 }
 
 impl Revocation {
@@ -470,6 +475,12 @@ impl Drop for Revocation {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // An attempt that unwound after replacing the engine never proved the
+        // replaced one deregistered: its keys may still reach the cache, so
+        // the rank must not release it.
+        if self.replaced_cache_id.is_some() {
+            state.revocation_unfenced = true;
+        }
         let retry_at = self.retry_at;
         self.end(&mut state, Some(retry_at));
     }
@@ -919,6 +930,7 @@ impl Shared {
             shared: self.clone(),
             retry_at: now + retry_after,
             ended: false,
+            replaced_cache_id: None,
         };
         // A failed spawn drops the revocation, which ends it.
         let spawned = thread::Builder::new()
@@ -981,7 +993,14 @@ impl Shared {
             // manifest names the replaced engine from here on.
             let replaced = self.transport.install_engine(engine);
             let replaced_cache_id = std::mem::replace(&mut state.cache_id, cache_id);
+            // An unwind after this point must leave the cache unreleasable,
+            // so record it before anything else runs.
+            revocation.replaced_cache_id = Some(replaced_cache_id.clone());
             state.connections.clear();
+            // Keep the replaced engines for the peer's lifetime before any
+            // later step can unwind: their sessions must not be reused while
+            // a Prefill writer may still hold them.
+            state.revoked_engines.extend(replaced.iter().cloned());
             (replaced, replaced_cache_id, attached.len())
         };
         if let Some(metrics) = &self.metrics {
@@ -996,7 +1015,6 @@ impl Shared {
             .collect();
         let fresh_session = self.transport.session_id();
         let mut state = self.state();
-        state.revoked_engines.extend(replaced);
         // The rooms whose manifests named the replaced engine.
         let named: Vec<u64> = state
             .admissions
@@ -1133,7 +1151,16 @@ impl DecodeOutbox {
         let cache_id = crate::new_instance_id()
             .map_err(StartError::CacheIdentity)
             .map_err(|error| error.to_string())?;
+        // Checks and replacement share one guard: a room admitted or a
+        // revocation started between them would be fenced against an engine
+        // that no longer exists.
         let mut state = self.shared.state();
+        if state.revoking {
+            return Err("cannot restore the cache while a revocation is running".to_owned());
+        }
+        if !state.tracked.is_empty() {
+            return Err("cannot restore the cache while KV receives are in flight".to_owned());
+        }
         self.shared.transport.restore_regions(true)?;
         state.cache_id = cache_id;
         state.connections.clear();
@@ -1207,18 +1234,34 @@ impl DecodeOutbox {
             tracing::debug!(rid, room, "not pre-allocating an ended request");
             return;
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
+        // A room whose route has not attached has nowhere to send its
+        // manifest, so no Prefill rank can reach its pages. Recording the
+        // admission anyway would leave a room that no writer serves: it
+        // never retires and keeps the cache from being released.
         let targets = state.targets.get(&room).cloned();
         let Some(targets) = targets else {
-            tracing::warn!(
-                rid,
+            tracing::warn!(rid, room, "event=ts_decode_admission_without_route");
+            state.fail(
                 room,
-                "a request without a route reached its remote prefill"
+                "the request reached its remote prefill before its route attached",
             );
             return;
         };
+        if state.attached_caches.get(&room) != Some(&state.cache_id) {
+            // Defense in depth: `revoke` fails every tracked room with
+            // targets before it replaces the cache identity, so a protocol
+            // run never reaches here. A room that survived would have its
+            // manifest name an engine its writes never registered with.
+            tracing::warn!(rid, room, "event=ts_decode_admission_after_cache_replaced");
+            state.fail(
+                room,
+                "the request's route attached under a replaced transfer engine",
+            );
+            return;
+        }
+        state.admissions.insert(room, request_pool_index);
+        state.waiting_since.insert(room, Instant::now());
+        state.rooms.update(room, TransferPoll::WaitingForInput);
         for target in targets.iter() {
             if let Err(error) = self.shared.transport.sockets.send(
                 &target.host,

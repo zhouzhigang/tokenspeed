@@ -34,6 +34,19 @@ use std::{
 
 static NEXT_LIBRARY: AtomicU64 = AtomicU64::new(0);
 
+/// Releases a destroy barrier even when the test unwinds: an engine blocked
+/// on it drops before its [`NativeLibrary`] does, which would deadlock.
+pub(crate) struct BlockedDestroys<'a> {
+    native: &'a NativeLibrary,
+}
+
+impl Drop for BlockedDestroys<'_> {
+    fn drop(&mut self) {
+        // A Drop must not panic while a test unwinds: release best effort.
+        let _ = std::fs::remove_file(self.native.directory.join("destroy-blocked"));
+    }
+}
+
 /// An isolated native library; its global engine state belongs to one test.
 pub(crate) struct NativeLibrary {
     directory: PathBuf,
@@ -52,12 +65,16 @@ impl NativeLibrary {
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n#define CREATE_FAIL_PATH {}\n#define REGISTER_FAIL_PATH {}\n#define DESTROY_BLOCK_PATH {}\n#define DESTROY_ENTERED_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
             c_path(&directory.join("unregister-fails")),
             c_path(&directory.join("write-fail-session")),
+            c_path(&directory.join("create-fails")),
+            c_path(&directory.join("register-fails")),
+            c_path(&directory.join("destroy-blocked")),
+            c_path(&directory.join("destroy-entered")),
         );
         std::fs::write(&source, native).expect("write native test library");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
@@ -125,7 +142,12 @@ impl NativeLibrary {
     /// Wait until `count` writes entered the native library's barrier.
     #[allow(dead_code)]
     pub(crate) fn wait_writes_entered(&self, count: usize, timeout: Duration) -> bool {
-        let entered = self.directory.join("write-entered");
+        self.wait_entered("write-entered", count, timeout)
+    }
+
+    /// Wait until `count` native calls entered the barrier `<name>`.
+    fn wait_entered(&self, name: &str, count: usize, timeout: Duration) -> bool {
+        let entered = self.directory.join(name);
         let deadline = Instant::now() + timeout;
         loop {
             if std::fs::read_to_string(&entered)
@@ -137,6 +159,48 @@ impl NativeLibrary {
                 return false;
             }
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Make every later region registration fail, as an exhausted device
+    /// would: a fresh engine cannot carry a cache write.
+    #[allow(dead_code)]
+    pub(crate) fn fail_registers(&self) {
+        std::fs::write(self.directory.join("register-fails"), b"")
+            .expect("fail native test region registration");
+    }
+
+    /// Make every later engine creation fail, as a retired or exhausted
+    /// device would: a fresh engine cannot start.
+    #[allow(dead_code)]
+    pub(crate) fn fail_creates(&self) {
+        std::fs::write(self.directory.join("create-fails"), b"")
+            .expect("fail native test engine creation");
+    }
+
+    /// Block every later engine destruction inside the native library until
+    /// the returned guard drops, including while a test unwinds.
+    #[allow(dead_code)]
+    pub(crate) fn block_destroys(&self) -> BlockedDestroys<'_> {
+        let _ = std::fs::remove_file(self.directory.join("destroy-entered"));
+        std::fs::write(self.directory.join("destroy-blocked"), b"")
+            .expect("block native test engine destruction");
+        BlockedDestroys { native: self }
+    }
+
+    /// Wait until at least one engine destruction entered the barrier.
+    #[allow(dead_code)]
+    pub(crate) fn wait_destroy_entered(&self, timeout: Duration) -> bool {
+        self.wait_entered("destroy-entered", 1, timeout)
+    }
+
+    /// Let blocked engine destructions finish.
+    #[allow(dead_code)]
+    pub(crate) fn release_destroys(&self) {
+        match std::fs::remove_file(self.directory.join("destroy-blocked")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("release native test engine destructions: {error}"),
         }
     }
 
@@ -171,6 +235,7 @@ impl Drop for NativeLibrary {
         // unblocking it so cleanup never copies into their freed memory.
         let _ = std::fs::remove_file(self.directory.join("owner-alive"));
         let _ = std::fs::remove_file(self.directory.join("write-blocked"));
+        let _ = std::fs::remove_file(self.directory.join("destroy-blocked"));
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -234,6 +299,7 @@ int ts_mooncake_abi_version(void) { return 1; }
 
 void *ts_mooncake_create(const char *host, const char *metadata,
                         const char *protocol, const char *devices) {
+    if (access(CREATE_FAIL_PATH, F_OK) == 0) return NULL;
     if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0 && strcmp(protocol, "tcp") != 0) return NULL;
     pthread_mutex_lock(&mutex);
     Engine *engine = NULL;
@@ -253,6 +319,14 @@ void *ts_mooncake_create(const char *host, const char *metadata,
 
 void ts_mooncake_destroy(void *raw) {
     Engine *engine = raw;
+    if (access(DESTROY_BLOCK_PATH, F_OK) == 0) {
+        FILE *entered = fopen(DESTROY_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
+        /* The owner marker bounds the wait, so a leaked barrier cannot hang
+           the process after its test finished. */
+        while (access(DESTROY_BLOCK_PATH, F_OK) == 0
+               && access(WRITE_OWNER_PATH, F_OK) == 0) usleep(1000);
+    }
     pthread_mutex_lock(&mutex);
     engines[engine->slot] = NULL;
     free(engine);
@@ -265,6 +339,9 @@ int ts_mooncake_rpc_port(void *raw) {
 
 int ts_mooncake_register(void *raw, void *address, size_t size) {
     Engine *engine = raw;
+    /* A device or pinned-memory exhaustion: the fresh engine cannot carry a
+       cache write. */
+    if (access(REGISTER_FAIL_PATH, F_OK) == 0) return -1;
     pthread_mutex_lock(&mutex);
     int result = -1;
     for (int i = 0; i < REGIONS; ++i) {

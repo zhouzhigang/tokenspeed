@@ -1228,6 +1228,30 @@ gets a new identity even if its transport IP and port are reused. The sender
 refreshes cached remote memory keys on address reuse without changing the
 public address used by EPD.
 
+### Failed KV writes and cancellation acknowledgments
+
+A Decode rank releases a failed receive's destination pages only after every
+Prefill target acknowledged its cancellation, or after a revocation with a real
+write fence retired them. A Prefill rank therefore withholds the acknowledgment
+for a room whose native write may still land: one that returned an error after
+a call may have been issued (including a partial batch), or whose worker
+unwound while running the write. A write that failed before submitting anything
+(creating or registering its engine, or validating its arguments before the
+batch's first native call) leaves nothing for a fence to retire, so it does not
+withhold the acknowledgment, although the room's other queued writes still do.
+A room whose worker unwound stays tracked for the life of the process, so its id
+is never registered for a new request.
+
+Deregistration fences remote writes on `rdma` only. On `ascend_direct` a room
+whose cancellation is never acknowledged can never be reused, and the rank keeps
+refusing cache release, weight replacement and sleep. The opt-in
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` is the one exception: it
+acknowledges an uncertain room after that many seconds without a fence, and
+never applies to a write whose worker unwound. A Decode rank also refuses to
+restore its cache while a revocation runs or KV receives are in flight, and
+fails a request whose manifest reaches it before its route attached or after
+its transfer engine was replaced.
+
 ### Decode receive capacity
 
 On a decode node, --disaggregation-decode-extra-slots adds shared resident
