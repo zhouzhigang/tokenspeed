@@ -57,6 +57,7 @@ fn shared_with_regions(native: &NativeLibrary, regions: Vec<(usize, usize)>) -> 
     Shared {
         panic_write: AtomicBool::new(false),
         panic_plan: AtomicBool::new(false),
+        panic_between_calls: AtomicBool::new(false),
         transport,
         layout: PrefillLayout {
             local: Contract::from_wire(layout(Some(0x1000)).as_bytes()).unwrap(),
@@ -1208,4 +1209,66 @@ fn a_failed_send_marks_its_room_before_the_engine_release() {
     }
     native.release_destroys();
     assert!(writer.join().unwrap().is_err());
+}
+
+#[test]
+fn a_write_that_unwinds_between_native_calls_stays_unwound_through_the_worker() {
+    let native = NativeLibrary::new();
+    let ReplacingWrite {
+        peer,
+        receiver: _receiver,
+        installed,
+        source,
+        other: _other,
+        destination,
+    } = replacing_engine_setup(&native);
+    let cache = installed.cache_id.clone();
+    {
+        let mut state = peer.state();
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Bootstrapping);
+    }
+    // Two copies: the first returns from the native library, then the write
+    // unwinds before the second is issued.
+    let copy = |at: usize| Copy::Spans {
+        sources: vec![source.as_ptr() as u64 + at as u64],
+        destinations: vec![destination.as_ptr() as u64 + at as u64],
+        lengths: vec![16],
+    };
+    let copies = [copy(0), copy(16)];
+    peer.panic_next_write_between_calls();
+    // The queued job owns its room's pending-chunk count, as a real one does,
+    // so the worker's unwind drops it exactly as in production.
+    peer.state().pending_chunks.insert(1, 1);
+    let pending = PendingChunk {
+        shared: peer.clone(),
+        room: 1,
+    };
+    let worker = {
+        let peer = peer.clone();
+        let installed = installed.clone();
+        thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                peer.write_copies(1, &installed, &copies)
+            }));
+            // The catch in `write_copies` re-raises; the worker loop's own
+            // catch then classifies the unwind.
+            assert!(unwound.is_err());
+            let poisoned = peer.record_worker_unwind(1);
+            drop(pending);
+            poisoned
+        })
+    };
+    assert!(!worker.join().unwrap(), "the state lock is not poisoned");
+    let state = peer.state();
+    // The first copy landed before the unwind.
+    assert_eq!(&destination[..16], &source[..16]);
+    assert_eq!(&destination[16..], &[0u8; 16]);
+    // The room is fenced although its queued job has retired.
+    assert!(state.unwound.contains(&1));
+    assert!(state.uncertain.contains_key(&1));
+    assert!(state.failed_sessions.contains_key(&cache));
+    assert!(!state.pending_chunks.contains_key(&1));
+    assert!(!state.writes_retired(1));
+    assert!(!state.cancellation_ready(1));
 }

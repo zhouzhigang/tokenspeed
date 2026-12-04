@@ -539,6 +539,10 @@ struct Shared {
     /// Tests only: make the next transfer unwind before its write path.
     #[cfg(test)]
     panic_plan: AtomicBool,
+    /// Tests only: make the next write unwind after its first copy returned
+    /// and before the next one is issued.
+    #[cfg(test)]
+    panic_between_calls: AtomicBool,
     transport: Arc<Transport>,
     layout: PrefillLayout,
     state: Mutex<State>,
@@ -567,6 +571,12 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn panic_next_plan(&self) {
         self.panic_plan.store(true, Ordering::SeqCst);
+    }
+
+    /// Tests only: unwind the next write between two of its native calls.
+    #[cfg(test)]
+    pub(crate) fn panic_next_write_between_calls(&self) {
+        self.panic_between_calls.store(true, Ordering::SeqCst);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1394,15 +1404,25 @@ impl Shared {
             if self.panic_write.swap(false, Ordering::SeqCst) {
                 panic!("test: the native write unwound");
             }
+            // The first copy really reaches the native library and returns;
+            // the unwind comes before the next call is issued.
+            #[cfg(test)]
+            if self.panic_between_calls.swap(false, Ordering::SeqCst) {
+                Transport::write_on_engine(&engine, &registration.session_id, &copies[..1])
+                    .expect("the first copy of the batch is written");
+                panic!("test: the write unwound between two native calls");
+            }
             Transport::write_on_engine(&engine, &registration.session_id, copies)
         }));
         let written = match written {
             Ok(written) => written,
             Err(payload) => {
-                // The write path unwound after a native call was issued: the
-                // write may have landed, so the room withholds its
-                // acknowledgment and its session is suspect. Both entries
-                // recover a lock the unwind may have poisoned.
+                // The write path unwound. A native call may have been issued
+                // and not returned, and an unwind before the first call looks
+                // the same from here, so assume the worst: the write may have
+                // landed, the room withholds its acknowledgment and its
+                // session is suspect. Both entries recover a lock the unwind
+                // may have poisoned.
                 self.mark_session_failed_after_unwind(&registration.cache_id);
                 self.fail_room_after_write_unwind(room);
                 std::panic::resume_unwind(payload);
@@ -2173,6 +2193,8 @@ impl PrefillPeer {
             panic_write: AtomicBool::new(false),
             #[cfg(test)]
             panic_plan: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_between_calls: AtomicBool::new(false),
             transport,
             layout: config.layout,
             state: Mutex::new(State::default()),

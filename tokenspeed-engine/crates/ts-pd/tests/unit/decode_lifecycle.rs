@@ -1082,3 +1082,34 @@ fn a_revocation_that_unwinds_after_installing_keeps_the_cache_unreleasable() {
     });
     assert!(!peer.shared.state().revocation_unfenced);
 }
+
+#[test]
+fn a_real_revocation_that_unwinds_after_installing_keeps_the_cache_unreleasable() {
+    let native = NativeLibrary::new();
+    let (peer, outbox, _mesh, _group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let before = peer.shared.state().cache_id.clone();
+    peer.shared.panic_next_revoke();
+    // The real `revoke` on its own thread, as `start_revocation` runs it: the
+    // fresh engine is installed, then the thread unwinds before the replaced
+    // engine was deregistered.
+    let mut revocation = Revocation {
+        shared: peer.shared.clone(),
+        retry_at: Instant::now(),
+        ended: false,
+        replaced_cache_id: None,
+    };
+    peer.shared.state().revoking = true;
+    let worker = thread::spawn(move || revocation.shared.clone().revoke(&mut revocation));
+    assert!(worker.join().is_err(), "the revocation must have unwound");
+    let state = peer.shared.state();
+    assert!(!state.revoking, "the unwound revocation must end");
+    assert_ne!(state.cache_id, before, "the fresh identity is installed");
+    // The replaced engines are kept, and the cache can never be released: the
+    // replaced engine was never proven deregistered.
+    assert!(!state.revoked_engines.is_empty());
+    assert!(state.revocation_unfenced);
+    drop(state);
+    let error = outbox.release_registration().unwrap_err();
+    assert!(error.contains("kept it registered"), "{error}");
+}

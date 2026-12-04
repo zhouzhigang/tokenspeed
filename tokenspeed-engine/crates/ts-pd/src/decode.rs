@@ -487,6 +487,10 @@ impl Drop for Revocation {
 }
 
 struct Shared {
+    /// Tests only: make the next revocation unwind right after it installed
+    /// its fresh engine, before the replaced one was deregistered.
+    #[cfg(test)]
+    panic_revoke: AtomicBool,
     transport: Arc<Transport>,
     state: Mutex<State>,
     local_ip: String,
@@ -509,6 +513,12 @@ struct Shared {
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("the PD state lock is poisoned")
+    }
+
+    /// Tests only: unwind the next revocation after it installed its engine.
+    #[cfg(test)]
+    pub(crate) fn panic_next_revoke(&self) {
+        self.panic_revoke.store(true, Ordering::SeqCst);
     }
 
     /// Prefill rank `rank` installed registration `id` of cache `cache_id`,
@@ -1003,6 +1013,11 @@ impl Shared {
             state.revoked_engines.extend(replaced.iter().cloned());
             (replaced, replaced_cache_id, attached.len())
         };
+        // After the state lock is released, so the unwind does not poison it.
+        #[cfg(test)]
+        if self.panic_revoke.swap(false, Ordering::SeqCst) {
+            panic!("test: the revocation unwound after installing its engine");
+        }
         if let Some(metrics) = &self.metrics {
             for _ in 0..failed {
                 metrics.record_failure();
@@ -1331,6 +1346,8 @@ impl DecodePeer {
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
         let transport = Transport::start(&config.peer, incoming)?;
         let shared = Arc::new(Shared {
+            #[cfg(test)]
+            panic_revoke: AtomicBool::new(false),
             transport,
             state: Mutex::new(State {
                 cache_id,
